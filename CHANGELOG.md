@@ -23,20 +23,20 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - Automated PKGBUILD version and sha256sums update in CI via update-pkgbuild composite action
 - install script to symlink the ssh-key-mgr binary into /usr/local/bin
 ### Fixed
-- Corrected broken cross-reference in github-workflows.instructions.md — anchor #visual-indicators updated to #output-helpers to match actual section name in shell-scripts.instructions.md
-- shell.firewall.examples.md open_port_for_private_networks no longer calls firewall-cmd --reload internally; added explicit caller-reload rule to shell.firewall.instructions.md
+- Corrected broken #output-helpers cross-reference in github-workflows.instructions.md
+- open_port_for_private_networks example no longer reloads firewall-cmd; callers must reload
 - die() now correctly writes to stderr so error messages are not captured by stdout pipelines
 - removed spurious debug echo in create subcommand that printed the ssh-keygen command line to stdout
 - IFS='\\n' no-op assignments in alias and revoke subcommands replaced with correct IFS handling
 - removed unused BASEDIR variable
 - import subcommand was copying the public key to the private key path
 - audit subcommand incorrectly exited non-zero when no default SSH key files existed
-- upload/rotate/revoke error messages now include the HTTP status code and response body from the key server instead of a bare failure message, making failures diagnosable without server log access
-- upload and remove now pass the request body to the key server via a temp file instead of piping into http_request; piping made http_request run as the last stage of a pipeline, which executes in a subshell in sh/dash, silently discarding the HTTP_STATUS/HTTP_BODY it set and leaving the caller with stale values from the previous request
-- Auto-generated key comments now use `hostnamectl --static` for the hostname, and creation fails fast if hostnamectl or a static hostname is unavailable
+- upload/rotate/revoke errors now include the key server's HTTP status code and response body
+- upload and remove pass the request body via a temp file, so HTTP_STATUS/HTTP_BODY are not stale
+- Auto-generated key comments use `hostnamectl --static` for the hostname, failing fast if unavailable
 ### Changed
 - die() must output to stderr so error messages are not swallowed by stdout pipelines
-- Replaced bare echo/printf calls with die/success/info output helpers throughout script for consistent user-facing output
+- Replaced bare echo/printf calls with die/success/info output helpers for consistent output
 ### Deprecated
 ### Removed
 ### Deployment Changes
