@@ -19,10 +19,12 @@ runs:
     - name: "Build Arch Linux package with makepkg"
       id: build
       shell: bash
+      env:
+        PKGBUILD_DIR_INPUT: "${{inputs.pkgbuild-dir}}"
       run: |
         set -euo pipefail
-        PKGBUILD_DIR="${{ github.workspace }}/${{ inputs.pkgbuild-dir }}"
-        OUTPUT_DIR="${{ runner.temp }}/arch-pkg-output"
+        PKGBUILD_DIR="${GITHUB_WORKSPACE}/${PKGBUILD_DIR_INPUT}"
+        OUTPUT_DIR="${RUNNER_TEMP}/arch-pkg-output"
         mkdir -p "${OUTPUT_DIR}"
         docker run --rm \
           --volume "${PKGBUILD_DIR}:/build" \
