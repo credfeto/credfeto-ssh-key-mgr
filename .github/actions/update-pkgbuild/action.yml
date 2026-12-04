@@ -19,17 +19,21 @@ runs:
   steps:
     - name: "Validate inputs"
       shell: bash
+      env:
+        PKGVER: "${{inputs.pkgver}}"
+        REPO: "${{inputs.github-repository}}"
+        PKGBUILD_DIR: "${{inputs.pkgbuild-dir}}"
       run: |
         set -euo pipefail
-        if [ -z "${{ inputs.pkgver }}" ]; then
+        if [ -z "${PKGVER}" ]; then
           echo "::error::pkgver input is required and must not be empty"
           exit 1
         fi
-        if [ -z "${{ inputs.github-repository }}" ]; then
+        if [ -z "${REPO}" ]; then
           echo "::error::github-repository input is required and must not be empty"
           exit 1
         fi
-        PKGBUILD="${{ github.workspace }}/${{ inputs.pkgbuild-dir }}/PKGBUILD"
+        PKGBUILD="${GITHUB_WORKSPACE}/${PKGBUILD_DIR}/PKGBUILD"
         if [ ! -f "${PKGBUILD}" ]; then
           echo "::error::PKGBUILD not found at ${PKGBUILD}"
           exit 1
@@ -37,10 +41,12 @@ runs:
 
     - name: "Update pkgver and pkgrel in PKGBUILD"
       shell: bash
+      env:
+        PKGVER: "${{inputs.pkgver}}"
+        PKGBUILD_DIR: "${{inputs.pkgbuild-dir}}"
       run: |
         set -euo pipefail
-        PKGBUILD="${{ github.workspace }}/${{ inputs.pkgbuild-dir }}/PKGBUILD"
-        PKGVER="${{ inputs.pkgver }}"
+        PKGBUILD="${GITHUB_WORKSPACE}/${PKGBUILD_DIR}/PKGBUILD"
         sed -i "s|^pkgver=.*|pkgver=${PKGVER}|" "${PKGBUILD}"
         sed -i "s|^pkgrel=.*|pkgrel=1|" "${PKGBUILD}"
         echo "ℹ️ Updated pkgver to ${PKGVER} and reset pkgrel to 1"
@@ -48,12 +54,13 @@ runs:
     - name: "Download release tarball and compute sha256sum"
       id: sha256
       shell: bash
+      env:
+        PKGVER: "${{inputs.pkgver}}"
+        REPO: "${{inputs.github-repository}}"
       run: |
         set -euo pipefail
-        PKGVER="${{ inputs.pkgver }}"
-        REPO="${{ inputs.github-repository }}"
         TARBALL_URL="https://github.com/${REPO}/archive/refs/tags/v${PKGVER}.tar.gz"
-        TARBALL_FILE="${{ runner.temp }}/source-${PKGVER}.tar.gz"
+        TARBALL_FILE="${RUNNER_TEMP}/source-${PKGVER}.tar.gz"
         echo "ℹ️ Downloading tarball from ${TARBALL_URL}"
         if ! curl --silent --show-error --fail --location --output "${TARBALL_FILE}" "${TARBALL_URL}"; then
           echo "::error::Failed to download release tarball from ${TARBALL_URL}. Ensure the tag v${PKGVER} exists on GitHub."
@@ -65,18 +72,22 @@ runs:
 
     - name: "Update sha256sums in PKGBUILD"
       shell: bash
+      env:
+        PKGBUILD_DIR: "${{inputs.pkgbuild-dir}}"
+        SHA256: "${{steps.sha256.outputs.sha256sum}}"
       run: |
         set -euo pipefail
-        PKGBUILD="${{ github.workspace }}/${{ inputs.pkgbuild-dir }}/PKGBUILD"
-        SHA256="${{ steps.sha256.outputs.sha256sum }}"
+        PKGBUILD="${GITHUB_WORKSPACE}/${PKGBUILD_DIR}/PKGBUILD"
         sed -i "s|^sha256sums=.*|sha256sums=('${SHA256}')|" "${PKGBUILD}"
         echo "✅ Updated sha256sums in PKGBUILD"
 
     - name: "Validate PKGBUILD syntax"
       shell: bash
+      env:
+        PKGBUILD_DIR: "${{inputs.pkgbuild-dir}}"
       run: |
         set -euo pipefail
-        PKGBUILD="${{ github.workspace }}/${{ inputs.pkgbuild-dir }}/PKGBUILD"
+        PKGBUILD="${GITHUB_WORKSPACE}/${PKGBUILD_DIR}/PKGBUILD"
         if bash -n "${PKGBUILD}"; then
           echo "✅ PKGBUILD syntax is valid"
         else
