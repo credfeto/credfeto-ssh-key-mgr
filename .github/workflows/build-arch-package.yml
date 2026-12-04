@@ -34,20 +34,21 @@ jobs:
       - name: "Calculate build version"
         id: version
         shell: bash
+        env:
+          INPUT_VERSION: "${{github.event.inputs.version}}"
+          BRANCH: "${{github.ref_name}}"
         run: |
           set -euo pipefail
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            PKGVER="${{ github.event.inputs.version }}"
+          if [ -n "${INPUT_VERSION}" ]; then
+            PKGVER="${INPUT_VERSION}"
             echo "ℹ️ Using manually supplied version: ${PKGVER}"
           else
             # Extract version from branch name: release/1.2.3 -> 1.2.3
-            BRANCH="${{ github.ref_name }}"
             PKGVER="${BRANCH#release/}"
             PKGVER="${PKGVER#hotfix/}"
             echo "ℹ️ Extracted version from branch '${BRANCH}': ${PKGVER}"
           fi
-          if [ -z "${PKGVER}" ] || [ "${PKGVER}" = "${{ github.ref_name }}" ]; then
-            BRANCH="${{ github.ref_name }}"
+          if [ -z "${PKGVER}" ] || [ "${PKGVER}" = "${BRANCH}" ]; then
             echo "::error::Could not determine version from branch '${BRANCH}'."
             echo "::error::Branch must follow release/<version> or hotfix/<version> pattern."
             exit 1
