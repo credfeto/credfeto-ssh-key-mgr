@@ -64,7 +64,12 @@ STUB
     export KEYS_SERVER_URL="http://keyserver.invalid"
 }
 
-assert_request_signs_challenge() {
+assert_request_pipes_signed_challenge() {
+    [ -f "$STUB_DIR/request.piped" ]
+    grep -qx "Content-Type: application/json" "$STUB_DIR/request.args"
+    [ "$(grep '^@' "$STUB_DIR/request.args")" = "@-" ]
+    run ! grep -q "signature" "$STUB_DIR/request.args"
+    [ "$(jq -r '.challenge' "$STUB_DIR/request.stdin")" = "$CHALLENGE" ]
     jq -j '.signature' "$STUB_DIR/request.stdin" > "$STUB_DIR/signature"
     printf '%s' "$CHALLENGE" | ssh-keygen -Y check-novalidate -n test-namespace -s "$STUB_DIR/signature"
 }
@@ -365,24 +370,19 @@ assert_request_signs_challenge() {
     use_stub_key_server
     run "$SCRIPT" upload --host up.example.com --user testuser
     [ "$status" -eq 0 ]
-    [ -f "$STUB_DIR/request.piped" ]
     [ "$(jq -r '.key' "$STUB_DIR/request.stdin")" = "$(cat "$HOME/.ssh/id_up.example.com.pub")" ]
-    [ "$(jq -r '.challenge' "$STUB_DIR/request.stdin")" = "$CHALLENGE" ]
     [ "$(jq -c 'keys' "$STUB_DIR/request.stdin")" = '["challenge","key","signature"]' ]
-    assert_request_signs_challenge
+    assert_request_pipes_signed_challenge
     [ "$(cat "$HOME/.ssh/id_up.example.com.keyserver-id")" = "key-123" ]
 }
 
-@test "upload posts to the user's key URL without naming a body file" {
+@test "upload posts to the user's key URL" {
     "$SCRIPT" create --host up.example.com --comment "Upload test"
     use_stub_key_server
     run "$SCRIPT" upload --host up.example.com --user testuser
     [ "$status" -eq 0 ]
     grep -qx "POST" "$STUB_DIR/request.args"
-    grep -qx "Content-Type: application/json" "$STUB_DIR/request.args"
     grep -qx "http://keyserver.invalid/keys/up.example.com/testuser" "$STUB_DIR/request.args"
-    [ "$(grep '^@' "$STUB_DIR/request.args")" = "@-" ]
-    run ! grep -q "signature" "$STUB_DIR/request.args"
 }
 
 @test "upload reports the status and body of a rejected request" {
@@ -456,15 +456,10 @@ create_uploaded_key() {
     create_uploaded_key
     run "$SCRIPT" revoke --host rm.example.com --user testuser
     [ "$status" -eq 0 ]
-    [ -f "$STUB_DIR/request.piped" ]
-    [ "$(jq -r '.challenge' "$STUB_DIR/request.stdin")" = "$CHALLENGE" ]
     [ "$(jq -c 'keys' "$STUB_DIR/request.stdin")" = '["challenge","signature"]' ]
-    assert_request_signs_challenge
+    assert_request_pipes_signed_challenge
     grep -qx "DELETE" "$STUB_DIR/request.args"
-    grep -qx "Content-Type: application/json" "$STUB_DIR/request.args"
     grep -qx "http://keyserver.invalid/keys/rm.example.com/testuser/key-123" "$STUB_DIR/request.args"
-    [ "$(grep '^@' "$STUB_DIR/request.args")" = "@-" ]
-    run ! grep -q "signature" "$STUB_DIR/request.args"
     [ ! -f "$KEY_ID_FILE" ]
 }
 
