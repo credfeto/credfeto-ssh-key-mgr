@@ -1,6 +1,6 @@
 #!/usr/bin/env bats
 
-# Tests for ssh-key-mgr — uses a temporary directory as $HOME so
+# Tests for ssh-key-mgr; uses a temporary directory as $HOME so
 # the real ~/.ssh is never touched.
 
 bats_require_minimum_version 1.5.0
@@ -70,7 +70,7 @@ assert_request_signs_challenge() {
 }
 
 # ---------------------------------------------------------------------------
-# Dispatcher — no action / help
+# Dispatcher: no action / help
 # ---------------------------------------------------------------------------
 
 @test "no arguments prints error and exits non-zero" {

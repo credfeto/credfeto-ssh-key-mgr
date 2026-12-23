@@ -308,9 +308,9 @@ create_ssh_key() {
   if [ -f "$PUBLIC_KEY_FILENAME" ]; then
     cat "$PUBLIC_KEY_FILENAME"
     if [ -n "$KEYS_SERVER_URL" ]; then
-      (upload_to_key_server "$HOST" "$REMOTE_USER") || info "Warning: key server upload failed — key was created locally"
+      (upload_to_key_server "$HOST" "$REMOTE_USER") || info "Warning: key server upload failed; key was created locally"
     else
-      info "KEYS_SERVER_URL not set — skipping key server upload"
+      info "KEYS_SERVER_URL not set; skipping key server upload"
     fi
   fi
 }
@@ -441,7 +441,7 @@ rotate_ssh_key() {
   if [ -f "$PRIVATE_KEY_FILENAME.new" ] && [ -f "$PRIVATE_KEY_FILENAME.new.pub" ]; then
     [ -d "$SSH_KEY_DIR/old" ] || mkdir -p "$SSH_KEY_DIR/old"
 
-    # Remove old key from server before moving it — signing requires the key to still be in place
+    # Remove old key from server before moving it; signing requires the key to still be in place
     remove_from_key_server "$HOST_FILE_HOST" "$REMOTE_USER" "$PRIVATE_KEY_FILENAME"
 
     # Backup old key files so can recover if needed although this really should be killed for security
@@ -455,9 +455,9 @@ rotate_ssh_key() {
   if [ -f "$PUBLIC_KEY_FILENAME" ]; then
     cat "$PUBLIC_KEY_FILENAME"
     if [ -n "$KEYS_SERVER_URL" ]; then
-      (upload_to_key_server "$HOST_FILE_HOST" "$REMOTE_USER") || info "Warning: key server upload failed — key was rotated locally"
+      (upload_to_key_server "$HOST_FILE_HOST" "$REMOTE_USER") || info "Warning: key server upload failed; key was rotated locally"
     else
-      info "KEYS_SERVER_URL not set — skipping key server upload"
+      info "KEYS_SERVER_URL not set; skipping key server upload"
     fi
   fi
 }
@@ -500,7 +500,7 @@ revoke_ssh_key()
   [ ! -f "$PRIVATE_KEY_FILENAME" ] && die "Private key does not exist: $PRIVATE_KEY_FILENAME"
   [ ! -f "$PUBLIC_KEY_FILENAME" ] && die "Public key does not exist: $PUBLIC_KEY_FILENAME"
 
-  # Remove from server before moving key files — signing requires the key to still be in place
+  # Remove from server before moving key files; signing requires the key to still be in place
   remove_from_key_server "$HOST_FILE_HOST" "$REMOTE_USER" "$PRIVATE_KEY_FILENAME"
 
   [ -d "$SSH_KEY_DIR/old" ] || mkdir -p "$SSH_KEY_DIR/old"
@@ -679,21 +679,21 @@ remove_from_key_server() {
   RMV_PRIVATE_KEY=$3
 
   if [ -z "$KEYS_SERVER_URL" ]; then
-    info "Warning: KEYS_SERVER_URL not set — skipping server removal"
+    info "Warning: KEYS_SERVER_URL not set; skipping server removal"
     return 0
   fi
   if ! command -v curl >/dev/null 2>&1; then
-    info "Warning: curl not found — skipping server removal"
+    info "Warning: curl not found; skipping server removal"
     return 0
   fi
   if ! command -v jq >/dev/null 2>&1; then
-    info "Warning: jq not found — skipping server removal"
+    info "Warning: jq not found; skipping server removal"
     return 0
   fi
 
   RMV_KEY_ID_FILE="$SSH_KEY_DIR/id_${RMV_HOST}.keyserver-id"
   if [ ! -f "$RMV_KEY_ID_FILE" ]; then
-    info "Warning: no keyId stored for $RMV_HOST — skipping server removal"
+    info "Warning: no keyId stored for $RMV_HOST; skipping server removal"
     return 0
   fi
   RMV_KEY_ID=$(cat "$RMV_KEY_ID_FILE")
@@ -706,7 +706,7 @@ remove_from_key_server() {
   case "$HTTP_STATUS" in
     2??) ;;
     *)
-      info "Warning: failed to fetch delete challenge (HTTP $HTTP_STATUS)$(http_error_suffix) — skipping server removal"
+      info "Warning: failed to fetch delete challenge (HTTP $HTTP_STATUS)$(http_error_suffix); skipping server removal"
       return 0
       ;;
   esac
@@ -716,7 +716,7 @@ remove_from_key_server() {
   RMV_NAMESPACE=$(printf '%s' "$RMV_CHALLENGE_JSON" | jq -r '.namespace')
 
   if [ -z "$RMV_CHALLENGE" ] || [ "$RMV_CHALLENGE" = "null" ]; then
-    info "Warning: key server returned invalid delete challenge — skipping server removal"
+    info "Warning: key server returned invalid delete challenge; skipping server removal"
     return 0
   fi
   if [ -z "$RMV_NAMESPACE" ] || [ "$RMV_NAMESPACE" = "null" ]; then
@@ -729,14 +729,14 @@ remove_from_key_server() {
   printf '%s' "$RMV_CHALLENGE" > "$RMV_TMP"
   if ! ssh-keygen -Y sign -f "$RMV_PRIVATE_KEY" -n "$RMV_NAMESPACE" "$RMV_TMP" >/dev/null 2>&1; then
     rm -f "$RMV_TMP" "${RMV_TMP}.sig"
-    info "Warning: ssh-keygen sign failed for $RMV_HOST — skipping server removal"
+    info "Warning: ssh-keygen sign failed for $RMV_HOST; skipping server removal"
     return 0
   fi
   RMV_SIGNATURE=$(cat "${RMV_TMP}.sig")
   rm -f "$RMV_TMP" "${RMV_TMP}.sig"
 
   if [ -z "$RMV_SIGNATURE" ]; then
-    info "Warning: ssh-keygen produced empty signature for $RMV_HOST — skipping server removal"
+    info "Warning: ssh-keygen produced empty signature for $RMV_HOST; skipping server removal"
     return 0
   fi
 
@@ -775,8 +775,8 @@ upload_to_key_server() {
   UPL_REMOTE_USER=$2
 
   [ -z "$KEYS_SERVER_URL" ] && die "KEYS_SERVER_URL is not set"
-  command -v curl >/dev/null 2>&1 || die "curl not found — install curl to use key server integration"
-  command -v jq   >/dev/null 2>&1 || die "jq not found — install jq to use key server integration"
+  command -v curl >/dev/null 2>&1 || die "curl not found; install curl to use key server integration"
+  command -v jq   >/dev/null 2>&1 || die "jq not found; install jq to use key server integration"
 
   UPL_KEY_BASE_NAME="id_$UPL_KEY_HOST"
   UPL_PRIVATE_KEY="$SSH_KEY_DIR/$UPL_KEY_BASE_NAME"
