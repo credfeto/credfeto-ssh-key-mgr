@@ -20,6 +20,55 @@ teardown() {
     true
 }
 
+# Puts a stub curl first on PATH and points the script at a fake key server.
+# The stub only reads stdin when told to with `--data-binary @-`, and records
+# whether stdin was a pipe, so a body sent any other way is not recorded.
+# Challenge requests and the upload/delete request are recorded separately.
+use_stub_key_server() {
+    export STUB_DIR="$BATS_TEST_TMPDIR/stub"
+    mkdir -p "$STUB_DIR/bin"
+    cat > "$STUB_DIR/bin/curl" <<'STUB'
+#!/bin/sh
+KIND=request
+PREVIOUS=
+READ_STDIN=0
+for ARG in "$@"; do
+    case "$ARG" in
+        http*challenge) KIND=challenge ;;
+    esac
+    [ "$PREVIOUS" = "--data-binary" ] && [ "$ARG" = "@-" ] && READ_STDIN=1
+    PREVIOUS=$ARG
+done
+printf '%s\n' "$@" > "$STUB_DIR/$KIND.args"
+if [ "$READ_STDIN" -eq 1 ]; then
+    [ -p /dev/stdin ] && touch "$STUB_DIR/$KIND.piped"
+    cat > "$STUB_DIR/$KIND.stdin"
+fi
+if [ -f "$STUB_DIR/$KIND.exit" ]; then
+    printf '\n000'
+    exit "$(cat "$STUB_DIR/$KIND.exit")"
+fi
+cat "$STUB_DIR/$KIND.response"
+printf '\n%s' "$(cat "$STUB_DIR/$KIND.status")"
+STUB
+    chmod +x "$STUB_DIR/bin/curl"
+    export PATH="$STUB_DIR/bin:$PATH"
+
+    # Characters that a shell, printf or JSON could mangle
+    CHALLENGE='100%s "quoted" \n * challenge'
+    jq -n --arg challenge "$CHALLENGE" \
+        '{"challenge":$challenge,"namespace":"test-namespace"}' > "$STUB_DIR/challenge.response"
+    echo 200 > "$STUB_DIR/challenge.status"
+    echo '{"keyId":"key-123"}' > "$STUB_DIR/request.response"
+    echo 200 > "$STUB_DIR/request.status"
+    export KEYS_SERVER_URL="http://keyserver.invalid"
+}
+
+assert_request_signs_challenge() {
+    jq -j '.signature' "$STUB_DIR/request.stdin" > "$STUB_DIR/signature"
+    printf '%s' "$CHALLENGE" | ssh-keygen -Y check-novalidate -n test-namespace -s "$STUB_DIR/signature"
+}
+
 # ---------------------------------------------------------------------------
 # Dispatcher — no action / help
 # ---------------------------------------------------------------------------
@@ -309,6 +358,121 @@ teardown() {
     run "$SCRIPT" upload --host uploadhost.example.com --user testuser
     [ "$status" -ne 0 ]
     [[ "$output" =~ "KEYS_SERVER_URL is not set" ]]
+}
+
+@test "upload pipes the signed key to curl and stores the returned key id" {
+    "$SCRIPT" create --host up.example.com --comment 'Upload 100%s "quoted" \n test'
+    use_stub_key_server
+    run "$SCRIPT" upload --host up.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [ -f "$STUB_DIR/request.piped" ]
+    [ "$(jq -r '.key' "$STUB_DIR/request.stdin")" = "$(cat "$HOME/.ssh/id_up.example.com.pub")" ]
+    [ "$(jq -r '.challenge' "$STUB_DIR/request.stdin")" = "$CHALLENGE" ]
+    [ "$(jq -c 'keys' "$STUB_DIR/request.stdin")" = '["challenge","key","signature"]' ]
+    assert_request_signs_challenge
+    [ "$(cat "$HOME/.ssh/id_up.example.com.keyserver-id")" = "key-123" ]
+}
+
+@test "upload posts to the user's key URL without naming a body file" {
+    "$SCRIPT" create --host up.example.com --comment "Upload test"
+    use_stub_key_server
+    run "$SCRIPT" upload --host up.example.com --user testuser
+    [ "$status" -eq 0 ]
+    grep -qx "POST" "$STUB_DIR/request.args"
+    grep -qx "Content-Type: application/json" "$STUB_DIR/request.args"
+    grep -qx "http://keyserver.invalid/keys/up.example.com/testuser" "$STUB_DIR/request.args"
+    [ "$(grep '^@' "$STUB_DIR/request.args")" = "@-" ]
+    run ! grep -q "signature" "$STUB_DIR/request.args"
+}
+
+@test "upload reports the status and body of a rejected request" {
+    "$SCRIPT" create --host up.example.com --comment "Upload test"
+    use_stub_key_server
+    echo 403 > "$STUB_DIR/request.status"
+    echo "signature rejected" > "$STUB_DIR/request.response"
+    run "$SCRIPT" upload --host up.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"(HTTP 403): signature rejected"* ]]
+    [ ! -f "$HOME/.ssh/id_up.example.com.keyserver-id" ]
+}
+
+@test "upload reports curl's exit code when the upload request fails" {
+    "$SCRIPT" create --host up.example.com --comment "Upload test"
+    use_stub_key_server
+    echo 26 > "$STUB_DIR/request.exit"
+    run "$SCRIPT" upload --host up.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"to upload key for up.example.com failed (curl exit code 26)"* ]]
+    [ ! -f "$HOME/.ssh/id_up.example.com.keyserver-id" ]
+}
+
+@test "upload reports curl's exit code when the challenge request fails" {
+    "$SCRIPT" create --host up.example.com --comment "Upload test"
+    use_stub_key_server
+    echo 7 > "$STUB_DIR/challenge.exit"
+    run "$SCRIPT" upload --host up.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"curl request to http://keyserver.invalid failed (curl exit code 7)"* ]]
+    [ ! -f "$STUB_DIR/request.args" ]
+}
+
+# ---------------------------------------------------------------------------
+# key server removal (through revoke)
+# ---------------------------------------------------------------------------
+
+create_uploaded_key() {
+    "$SCRIPT" create --host rm.example.com --comment "Removal test"
+    KEY_ID_FILE="$HOME/.ssh/id_rm.example.com.keyserver-id"
+    echo "key-123" > "$KEY_ID_FILE"
+    use_stub_key_server
+}
+
+@test "revoke pipes the signed delete request to curl and removes the key id" {
+    create_uploaded_key
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [ -f "$STUB_DIR/request.piped" ]
+    [ "$(jq -r '.challenge' "$STUB_DIR/request.stdin")" = "$CHALLENGE" ]
+    [ "$(jq -c 'keys' "$STUB_DIR/request.stdin")" = '["challenge","signature"]' ]
+    assert_request_signs_challenge
+    grep -qx "DELETE" "$STUB_DIR/request.args"
+    grep -qx "Content-Type: application/json" "$STUB_DIR/request.args"
+    grep -qx "http://keyserver.invalid/keys/rm.example.com/testuser/key-123" "$STUB_DIR/request.args"
+    [ "$(grep '^@' "$STUB_DIR/request.args")" = "@-" ]
+    run ! grep -q "signature" "$STUB_DIR/request.args"
+    [ ! -f "$KEY_ID_FILE" ]
+}
+
+@test "revoke still revokes locally when the server rejects the removal" {
+    create_uploaded_key
+    echo 500 > "$STUB_DIR/request.status"
+    echo "server broke" > "$STUB_DIR/request.response"
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"(HTTP 500): server broke"* ]]
+    [ -f "$KEY_ID_FILE" ]
+    [ -f "$HOME/.ssh/old/id_rm.example.com.revoked" ]
+}
+
+@test "revoke still revokes locally when the removal request fails in curl" {
+    create_uploaded_key
+    echo 26 > "$STUB_DIR/request.exit"
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"to remove key for rm.example.com failed (curl exit code 26)"* ]]
+    [ -f "$KEY_ID_FILE" ]
+    [ -f "$HOME/.ssh/old/id_rm.example.com.revoked" ]
+}
+
+@test "revoke still revokes locally when the challenge request fails in curl" {
+    create_uploaded_key
+    echo 7 > "$STUB_DIR/challenge.exit"
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"curl request to http://keyserver.invalid failed (curl exit code 7)"* ]]
+    [ ! -f "$STUB_DIR/request.args" ]
+    [ -f "$KEY_ID_FILE" ]
+    [ -f "$HOME/.ssh/old/id_rm.example.com.revoked" ]
 }
 
 # ---------------------------------------------------------------------------
