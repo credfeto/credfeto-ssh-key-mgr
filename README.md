@@ -1,6 +1,6 @@
 # credfeto-ssh-key-mgr
 
-SSH Key Manager — a POSIX shell script that manages per-host SSH keys and their entries in `~/.ssh/config`.
+SSH Key Manager: a POSIX shell script that manages per-host SSH keys and their entries in `~/.ssh/config`.
 
 Each host gets its own ed25519 key pair named `id_<host>` stored in `~/.ssh/`. The script keeps `~/.ssh/config` in sync so SSH automatically uses the correct identity file for each host.
 
@@ -82,7 +82,7 @@ ssh-key-mgr revoke --host <host> [--user <user>]
 
 The old key files are retained in `~/.ssh/old/` so they can be recovered if needed, though they should not be reused.
 
-If `KEYS_SERVER_URL` is set and a `.keyserver-id` file exists for the host, the key is removed from the key server before the local files are moved. The key server step is skipped with a warning if `KEYS_SERVER_URL` is unset, `curl`/`jq` are unavailable, or no `.keyserver-id` file is present — the local revoke operation always completes.
+If `KEYS_SERVER_URL` is set and a `.keyserver-id` file exists for the host, the key is removed from the key server before the local files are moved. The key server step is skipped with a warning if `KEYS_SERVER_URL` is unset, `curl`/`jq` are unavailable, or no `.keyserver-id` file is present; the local revoke operation always completes.
 
 ### rotate
 
@@ -101,7 +101,7 @@ ssh-key-mgr rotate --host <host> --comment <comment> [--no-password] [--user <us
 
 After rotation the new public key is printed to stdout.
 
-If `KEYS_SERVER_URL` is set, the old key is removed from the key server (signed with the old private key, before it is moved) and the new key is uploaded. Each server step is skipped with a warning if it cannot complete — the local rotate operation always completes.
+If `KEYS_SERVER_URL` is set, the old key is removed from the key server (signed with the old private key, before it is moved) and the new key is uploaded. Each server step is skipped with a warning if it cannot complete; the local rotate operation always completes.
 
 ### show
 
@@ -152,7 +152,7 @@ The key pair is copied to `~/.ssh/id_<host>` and a host entry is added to `~/.ss
 
 ### upload
 
-Upload an already-installed public key to a [credfeto-ssh-key-server](https://github.com/credfeto/credfeto-ssh-key-server) instance. The key must already exist locally — this command does not create or modify any local key files.
+Upload an already-installed public key to a [credfeto-ssh-key-server](https://github.com/credfeto/credfeto-ssh-key-server) instance. The key must already exist locally; this command does not create or modify any local key files.
 
 ```sh
 ssh-key-mgr upload --host <host> [--user <user>]

@@ -35,6 +35,10 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - upload and remove pass the request body via a temp file, so HTTP_STATUS/HTTP_BODY are not stale
 - Auto-generated key comments use `hostnamectl --static` for the hostname, failing fast if unavailable
 - Set persist-credentials: false on checkout steps in own workflows (#71)
+- upload and server key removal work when curl cannot read the temp directory (#75)
+- curl failures report curl's exit code instead of saying the server could not be reached (#75)
+- revoke and rotate warn and skip server removal when the delete challenge has no namespace (#78)
+- a failed signing during upload no longer leaves a signature temp file behind (#79)
 ### Changed
 - die() must output to stderr so error messages are not swallowed by stdout pipelines
 - Replaced bare echo/printf calls with die/success/info output helpers for consistent output

@@ -131,15 +131,30 @@ warn() {
 # HTTP_STATUS and the response body into HTTP_BODY so callers can report a
 # meaningful error instead of a bare "failed" message. Returns curl's own
 # exit code, which only reflects transport-level failures (DNS, TLS,
-# connection refused) since -f is deliberately not used.
-# Callers with a request body MUST pass it via --data-binary @<tempfile>,
-# never by piping into this function: `producer | http_request ...` runs
-# http_request as the last stage of a pipeline, which executes in a
-# subshell in sh/dash, so HTTP_STATUS/HTTP_BODY would be set there and
-# discarded instead of visible to the caller.
+# connection refused) or local ones, since -f is deliberately not used. The
+# exit code is also kept in HTTP_RC, because `if ! http_request` hides $?.
+# Callers with a request body MUST use http_request_with_body, never pipe
+# into this function: `producer | http_request ...` runs http_request as the
+# last stage of a pipeline, which executes in a subshell in sh/dash, so
+# HTTP_STATUS/HTTP_BODY would be set there and discarded instead of visible
+# to the caller.
 http_request() {
     HTTP_RAW=$(curl -s -w '\n%{http_code}' "$@")
-    HTTP_RC=$?
+    parse_http_response $?
+}
+
+# As http_request, but sends the first argument as the request body.
+# The body goes through a pipe, never a file (not even redirected to stdin),
+# because a sandboxed curl may be denied access to the temp directory.
+http_request_with_body() {
+    HTTP_REQUEST_BODY=$1
+    shift
+    HTTP_RAW=$(printf '%s' "$HTTP_REQUEST_BODY" | curl -s -w '\n%{http_code}' "$@" --data-binary @-)
+    parse_http_response $?
+}
+
+parse_http_response() {
+    HTTP_RC=$1
     HTTP_STATUS=$(printf '%s\n' "$HTTP_RAW" | tail -n 1)
     HTTP_BODY=$(printf '%s\n' "$HTTP_RAW" | sed '$d')
     return "$HTTP_RC"
@@ -293,9 +308,9 @@ create_ssh_key() {
   if [ -f "$PUBLIC_KEY_FILENAME" ]; then
     cat "$PUBLIC_KEY_FILENAME"
     if [ -n "$KEYS_SERVER_URL" ]; then
-      (upload_to_key_server "$HOST" "$REMOTE_USER") || info "Warning: key server upload failed — key was created locally"
+      (upload_to_key_server "$HOST" "$REMOTE_USER") || info "Warning: key server upload failed; key was created locally"
     else
-      info "KEYS_SERVER_URL not set — skipping key server upload"
+      info "KEYS_SERVER_URL not set; skipping key server upload"
     fi
   fi
 }
@@ -426,7 +441,7 @@ rotate_ssh_key() {
   if [ -f "$PRIVATE_KEY_FILENAME.new" ] && [ -f "$PRIVATE_KEY_FILENAME.new.pub" ]; then
     [ -d "$SSH_KEY_DIR/old" ] || mkdir -p "$SSH_KEY_DIR/old"
 
-    # Remove old key from server before moving it — signing requires the key to still be in place
+    # Remove old key from server before moving it; signing requires the key to still be in place
     remove_from_key_server "$HOST_FILE_HOST" "$REMOTE_USER" "$PRIVATE_KEY_FILENAME"
 
     # Backup old key files so can recover if needed although this really should be killed for security
@@ -440,9 +455,9 @@ rotate_ssh_key() {
   if [ -f "$PUBLIC_KEY_FILENAME" ]; then
     cat "$PUBLIC_KEY_FILENAME"
     if [ -n "$KEYS_SERVER_URL" ]; then
-      (upload_to_key_server "$HOST_FILE_HOST" "$REMOTE_USER") || info "Warning: key server upload failed — key was rotated locally"
+      (upload_to_key_server "$HOST_FILE_HOST" "$REMOTE_USER") || info "Warning: key server upload failed; key was rotated locally"
     else
-      info "KEYS_SERVER_URL not set — skipping key server upload"
+      info "KEYS_SERVER_URL not set; skipping key server upload"
     fi
   fi
 }
@@ -485,7 +500,7 @@ revoke_ssh_key()
   [ ! -f "$PRIVATE_KEY_FILENAME" ] && die "Private key does not exist: $PRIVATE_KEY_FILENAME"
   [ ! -f "$PUBLIC_KEY_FILENAME" ] && die "Public key does not exist: $PUBLIC_KEY_FILENAME"
 
-  # Remove from server before moving key files — signing requires the key to still be in place
+  # Remove from server before moving key files; signing requires the key to still be in place
   remove_from_key_server "$HOST_FILE_HOST" "$REMOTE_USER" "$PRIVATE_KEY_FILENAME"
 
   [ -d "$SSH_KEY_DIR/old" ] || mkdir -p "$SSH_KEY_DIR/old"
@@ -664,34 +679,34 @@ remove_from_key_server() {
   RMV_PRIVATE_KEY=$3
 
   if [ -z "$KEYS_SERVER_URL" ]; then
-    info "Warning: KEYS_SERVER_URL not set — skipping server removal"
+    info "Warning: KEYS_SERVER_URL not set; skipping server removal"
     return 0
   fi
   if ! command -v curl >/dev/null 2>&1; then
-    info "Warning: curl not found — skipping server removal"
+    info "Warning: curl not found; skipping server removal"
     return 0
   fi
   if ! command -v jq >/dev/null 2>&1; then
-    info "Warning: jq not found — skipping server removal"
+    info "Warning: jq not found; skipping server removal"
     return 0
   fi
 
   RMV_KEY_ID_FILE="$SSH_KEY_DIR/id_${RMV_HOST}.keyserver-id"
   if [ ! -f "$RMV_KEY_ID_FILE" ]; then
-    info "Warning: no keyId stored for $RMV_HOST — skipping server removal"
+    info "Warning: no keyId stored for $RMV_HOST; skipping server removal"
     return 0
   fi
   RMV_KEY_ID=$(cat "$RMV_KEY_ID_FILE")
 
   info "Fetching delete challenge for $RMV_HOST/$RMV_USER..."
   if ! http_request "$KEYS_SERVER_URL/keys/$RMV_HOST/$RMV_USER/$RMV_KEY_ID/challenge"; then
-    info "Warning: failed to reach key server at $KEYS_SERVER_URL — skipping server removal"
+    info "Warning: curl request to $KEYS_SERVER_URL failed (curl exit code $HTTP_RC); skipping server removal"
     return 0
   fi
   case "$HTTP_STATUS" in
     2??) ;;
     *)
-      info "Warning: failed to fetch delete challenge (HTTP $HTTP_STATUS)$(http_error_suffix) — skipping server removal"
+      info "Warning: failed to fetch delete challenge (HTTP $HTTP_STATUS)$(http_error_suffix); skipping server removal"
       return 0
       ;;
   esac
@@ -701,7 +716,11 @@ remove_from_key_server() {
   RMV_NAMESPACE=$(printf '%s' "$RMV_CHALLENGE_JSON" | jq -r '.namespace')
 
   if [ -z "$RMV_CHALLENGE" ] || [ "$RMV_CHALLENGE" = "null" ]; then
-    info "Warning: key server returned invalid delete challenge — skipping server removal"
+    info "Warning: key server returned invalid delete challenge; skipping server removal"
+    return 0
+  fi
+  if [ -z "$RMV_NAMESPACE" ] || [ "$RMV_NAMESPACE" = "null" ]; then
+    info "Warning: key server returned an invalid namespace in the delete challenge; skipping server removal"
     return 0
   fi
 
@@ -710,29 +729,26 @@ remove_from_key_server() {
   printf '%s' "$RMV_CHALLENGE" > "$RMV_TMP"
   if ! ssh-keygen -Y sign -f "$RMV_PRIVATE_KEY" -n "$RMV_NAMESPACE" "$RMV_TMP" >/dev/null 2>&1; then
     rm -f "$RMV_TMP" "${RMV_TMP}.sig"
-    info "Warning: ssh-keygen sign failed for $RMV_HOST — skipping server removal"
+    info "Warning: ssh-keygen sign failed for $RMV_HOST; skipping server removal"
     return 0
   fi
   RMV_SIGNATURE=$(cat "${RMV_TMP}.sig")
   rm -f "$RMV_TMP" "${RMV_TMP}.sig"
 
   if [ -z "$RMV_SIGNATURE" ]; then
-    info "Warning: ssh-keygen produced empty signature for $RMV_HOST — skipping server removal"
+    info "Warning: ssh-keygen produced empty signature for $RMV_HOST; skipping server removal"
     return 0
   fi
 
   info "Removing key from $KEYS_SERVER_URL..."
-  RMV_BODY_TMP=$(mktemp)
-  jq -n \
+  RMV_BODY=$(jq -n \
     --arg challenge "$RMV_CHALLENGE" \
     --arg signature "$RMV_SIGNATURE" \
-    '{"challenge":$challenge,"signature":$signature}' > "$RMV_BODY_TMP"
+    '{"challenge":$challenge,"signature":$signature}')
 
-  if http_request -X DELETE \
+  if http_request_with_body "$RMV_BODY" -X DELETE \
         -H 'Content-Type: application/json' \
-        "$KEYS_SERVER_URL/keys/$RMV_HOST/$RMV_USER/$RMV_KEY_ID" \
-        --data-binary "@$RMV_BODY_TMP"; then
-    rm -f "$RMV_BODY_TMP"
+        "$KEYS_SERVER_URL/keys/$RMV_HOST/$RMV_USER/$RMV_KEY_ID"; then
     case "$HTTP_STATUS" in
       2??)
         rm -f "$RMV_KEY_ID_FILE"
@@ -743,8 +759,7 @@ remove_from_key_server() {
         ;;
     esac
   else
-    rm -f "$RMV_BODY_TMP"
-    info "Warning: failed to reach key server at $KEYS_SERVER_URL to remove key for $RMV_HOST"
+    info "Warning: curl request to $KEYS_SERVER_URL to remove key for $RMV_HOST failed (curl exit code $HTTP_RC)"
   fi
 }
 
@@ -760,8 +775,8 @@ upload_to_key_server() {
   UPL_REMOTE_USER=$2
 
   [ -z "$KEYS_SERVER_URL" ] && die "KEYS_SERVER_URL is not set"
-  command -v curl >/dev/null 2>&1 || die "curl not found — install curl to use key server integration"
-  command -v jq   >/dev/null 2>&1 || die "jq not found — install jq to use key server integration"
+  command -v curl >/dev/null 2>&1 || die "curl not found; install curl to use key server integration"
+  command -v jq   >/dev/null 2>&1 || die "jq not found; install jq to use key server integration"
 
   UPL_KEY_BASE_NAME="id_$UPL_KEY_HOST"
   UPL_PRIVATE_KEY="$SSH_KEY_DIR/$UPL_KEY_BASE_NAME"
@@ -778,7 +793,7 @@ upload_to_key_server() {
 
   info "Fetching add-challenge for $UPL_KEY_HOST/$UPL_REMOTE_USER..."
   if ! http_request "$KEYS_SERVER_URL/keys/$UPL_KEY_HOST/$UPL_REMOTE_USER/add-challenge"; then
-    die "Failed to reach key server at $KEYS_SERVER_URL"
+    die "curl request to $KEYS_SERVER_URL failed (curl exit code $HTTP_RC)"
   fi
   case "$HTTP_STATUS" in
     2??) ;;
@@ -800,7 +815,7 @@ upload_to_key_server() {
   UPL_TMP=$(mktemp)
   printf '%s' "$UPL_CHALLENGE" > "$UPL_TMP"
   if ! ssh-keygen -Y sign -f "$UPL_PRIVATE_KEY" -n "$UPL_NAMESPACE" "$UPL_TMP" >/dev/null 2>&1; then
-    rm -f "$UPL_TMP"
+    rm -f "$UPL_TMP" "${UPL_TMP}.sig"
     die "ssh-keygen sign failed for $UPL_KEY_HOST"
   fi
   UPL_SIGNATURE=$(cat "${UPL_TMP}.sig")
@@ -816,17 +831,11 @@ upload_to_key_server() {
     --arg signature "$UPL_SIGNATURE" \
     '{"key":$key,"challenge":$challenge,"signature":$signature}')
 
-  UPL_BODY_TMP=$(mktemp)
-  printf '%s' "$REQUEST_BODY" > "$UPL_BODY_TMP"
-
-  if ! http_request -X POST \
+  if ! http_request_with_body "$REQUEST_BODY" -X POST \
     -H 'Content-Type: application/json' \
-    "$KEYS_SERVER_URL/keys/$UPL_KEY_HOST/$UPL_REMOTE_USER" \
-    --data-binary "@$UPL_BODY_TMP"; then
-    rm -f "$UPL_BODY_TMP"
-    die "Failed to reach key server at $KEYS_SERVER_URL to upload key for $UPL_KEY_HOST"
+    "$KEYS_SERVER_URL/keys/$UPL_KEY_HOST/$UPL_REMOTE_USER"; then
+    die "curl request to $KEYS_SERVER_URL to upload key for $UPL_KEY_HOST failed (curl exit code $HTTP_RC)"
   fi
-  rm -f "$UPL_BODY_TMP"
 
   case "$HTTP_STATUS" in
     2??) ;;

@@ -1,6 +1,6 @@
 #!/usr/bin/env bats
 
-# Tests for ssh-key-mgr — uses a temporary directory as $HOME so
+# Tests for ssh-key-mgr; uses a temporary directory as $HOME so
 # the real ~/.ssh is never touched.
 
 bats_require_minimum_version 1.5.0
@@ -20,8 +20,62 @@ teardown() {
     true
 }
 
+# Puts a stub curl first on PATH and points the script at a fake key server.
+# The stub only reads stdin when told to with `--data-binary @-`, and records
+# whether stdin was a pipe, so a body sent any other way is not recorded.
+# Challenge requests and the upload/delete request are recorded separately.
+use_stub_key_server() {
+    export STUB_DIR="$BATS_TEST_TMPDIR/stub"
+    mkdir -p "$STUB_DIR/bin"
+    cat > "$STUB_DIR/bin/curl" <<'STUB'
+#!/bin/sh
+KIND=request
+PREVIOUS=
+READ_STDIN=0
+for ARG in "$@"; do
+    case "$ARG" in
+        http*challenge) KIND=challenge ;;
+    esac
+    [ "$PREVIOUS" = "--data-binary" ] && [ "$ARG" = "@-" ] && READ_STDIN=1
+    PREVIOUS=$ARG
+done
+printf '%s\n' "$@" > "$STUB_DIR/$KIND.args"
+if [ "$READ_STDIN" -eq 1 ]; then
+    [ -p /dev/stdin ] && touch "$STUB_DIR/$KIND.piped"
+    cat > "$STUB_DIR/$KIND.stdin"
+fi
+if [ -f "$STUB_DIR/$KIND.exit" ]; then
+    printf '\n000'
+    exit "$(cat "$STUB_DIR/$KIND.exit")"
+fi
+cat "$STUB_DIR/$KIND.response"
+printf '\n%s' "$(cat "$STUB_DIR/$KIND.status")"
+STUB
+    chmod +x "$STUB_DIR/bin/curl"
+    export PATH="$STUB_DIR/bin:$PATH"
+
+    # Characters that a shell, printf or JSON could mangle
+    CHALLENGE='100%s "quoted" \n * challenge'
+    jq -n --arg challenge "$CHALLENGE" \
+        '{"challenge":$challenge,"namespace":"test-namespace"}' > "$STUB_DIR/challenge.response"
+    echo 200 > "$STUB_DIR/challenge.status"
+    echo '{"keyId":"key-123"}' > "$STUB_DIR/request.response"
+    echo 200 > "$STUB_DIR/request.status"
+    export KEYS_SERVER_URL="http://keyserver.invalid"
+}
+
+assert_request_pipes_signed_challenge() {
+    [ -f "$STUB_DIR/request.piped" ]
+    grep -qx "Content-Type: application/json" "$STUB_DIR/request.args"
+    [ "$(grep '^@' "$STUB_DIR/request.args")" = "@-" ]
+    run ! grep -q "signature" "$STUB_DIR/request.args"
+    [ "$(jq -r '.challenge' "$STUB_DIR/request.stdin")" = "$CHALLENGE" ]
+    jq -j '.signature' "$STUB_DIR/request.stdin" > "$STUB_DIR/signature"
+    printf '%s' "$CHALLENGE" | ssh-keygen -Y check-novalidate -n test-namespace -s "$STUB_DIR/signature"
+}
+
 # ---------------------------------------------------------------------------
-# Dispatcher — no action / help
+# Dispatcher: no action / help
 # ---------------------------------------------------------------------------
 
 @test "no arguments prints error and exits non-zero" {
@@ -309,6 +363,160 @@ teardown() {
     run "$SCRIPT" upload --host uploadhost.example.com --user testuser
     [ "$status" -ne 0 ]
     [[ "$output" =~ "KEYS_SERVER_URL is not set" ]]
+}
+
+@test "upload pipes the signed key to curl and stores the returned key id" {
+    "$SCRIPT" create --host up.example.com --comment 'Upload 100%s "quoted" \n test'
+    use_stub_key_server
+    run "$SCRIPT" upload --host up.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [ "$(jq -r '.key' "$STUB_DIR/request.stdin")" = "$(cat "$HOME/.ssh/id_up.example.com.pub")" ]
+    [ "$(jq -c 'keys' "$STUB_DIR/request.stdin")" = '["challenge","key","signature"]' ]
+    assert_request_pipes_signed_challenge
+    [ "$(cat "$HOME/.ssh/id_up.example.com.keyserver-id")" = "key-123" ]
+}
+
+@test "upload posts to the user's key URL" {
+    "$SCRIPT" create --host up.example.com --comment "Upload test"
+    use_stub_key_server
+    run "$SCRIPT" upload --host up.example.com --user testuser
+    [ "$status" -eq 0 ]
+    grep -qx "POST" "$STUB_DIR/request.args"
+    grep -qx "http://keyserver.invalid/keys/up.example.com/testuser" "$STUB_DIR/request.args"
+}
+
+@test "upload reports the status and body of a rejected request" {
+    "$SCRIPT" create --host up.example.com --comment "Upload test"
+    use_stub_key_server
+    echo 403 > "$STUB_DIR/request.status"
+    echo "signature rejected" > "$STUB_DIR/request.response"
+    run "$SCRIPT" upload --host up.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"(HTTP 403): signature rejected"* ]]
+    [ ! -f "$HOME/.ssh/id_up.example.com.keyserver-id" ]
+}
+
+@test "upload reports curl's exit code when the upload request fails" {
+    "$SCRIPT" create --host up.example.com --comment "Upload test"
+    use_stub_key_server
+    echo 26 > "$STUB_DIR/request.exit"
+    run "$SCRIPT" upload --host up.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"to upload key for up.example.com failed (curl exit code 26)"* ]]
+    [ ! -f "$HOME/.ssh/id_up.example.com.keyserver-id" ]
+}
+
+@test "upload reports curl's exit code when the challenge request fails" {
+    "$SCRIPT" create --host up.example.com --comment "Upload test"
+    use_stub_key_server
+    echo 7 > "$STUB_DIR/challenge.exit"
+    run "$SCRIPT" upload --host up.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"curl request to http://keyserver.invalid failed (curl exit code 7)"* ]]
+    [ ! -f "$STUB_DIR/request.args" ]
+}
+
+@test "upload leaves no temp files when signing fails after writing a partial signature" {
+    "$SCRIPT" create --host up.example.com --comment "Upload test"
+    use_stub_key_server
+    # Signs nothing: leaves a partial signature beside the file to sign, which
+    # is the last argument, and records its path to show where it was written
+    cat > "$STUB_DIR/bin/ssh-keygen" <<'STUB'
+#!/bin/sh
+for ARG in "$@"; do
+    SIGN_FILE=$ARG
+done
+echo "partial" > "$SIGN_FILE.sig"
+echo "$SIGN_FILE.sig" > "$STUB_DIR/partial-signature.path"
+exit 1
+STUB
+    chmod +x "$STUB_DIR/bin/ssh-keygen"
+    export TMPDIR="$BATS_TEST_TMPDIR/tmp"
+    mkdir -p "$TMPDIR"
+    run "$SCRIPT" upload --host up.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"ssh-keygen sign failed for up.example.com"* ]]
+    [[ "$(cat "$STUB_DIR/partial-signature.path")" == "$TMPDIR/"* ]]
+    [ -z "$(ls -A "$TMPDIR")" ]
+    [ ! -f "$STUB_DIR/request.args" ]
+}
+
+# ---------------------------------------------------------------------------
+# key server removal (through revoke)
+# ---------------------------------------------------------------------------
+
+create_uploaded_key() {
+    "$SCRIPT" create --host rm.example.com --comment "Removal test"
+    KEY_ID_FILE="$HOME/.ssh/id_rm.example.com.keyserver-id"
+    echo "key-123" > "$KEY_ID_FILE"
+    use_stub_key_server
+}
+
+assert_revoked_locally_only() {
+    [ -f "$KEY_ID_FILE" ]
+    [ ! -f "$HOME/.ssh/id_rm.example.com" ]
+    [ -f "$HOME/.ssh/old/id_rm.example.com.revoked" ]
+}
+
+@test "revoke pipes the signed delete request to curl and removes the key id" {
+    create_uploaded_key
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [ "$(jq -c 'keys' "$STUB_DIR/request.stdin")" = '["challenge","signature"]' ]
+    assert_request_pipes_signed_challenge
+    grep -qx "DELETE" "$STUB_DIR/request.args"
+    grep -qx "http://keyserver.invalid/keys/rm.example.com/testuser/key-123" "$STUB_DIR/request.args"
+    [ ! -f "$KEY_ID_FILE" ]
+}
+
+@test "revoke still revokes locally when the server rejects the removal" {
+    create_uploaded_key
+    echo 500 > "$STUB_DIR/request.status"
+    echo "server broke" > "$STUB_DIR/request.response"
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"(HTTP 500): server broke"* ]]
+    assert_revoked_locally_only
+}
+
+@test "revoke still revokes locally when the removal request fails in curl" {
+    create_uploaded_key
+    echo 26 > "$STUB_DIR/request.exit"
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"to remove key for rm.example.com failed (curl exit code 26)"* ]]
+    assert_revoked_locally_only
+}
+
+@test "revoke still revokes locally when the challenge request fails in curl" {
+    create_uploaded_key
+    echo 7 > "$STUB_DIR/challenge.exit"
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"curl request to http://keyserver.invalid failed (curl exit code 7)"* ]]
+    [ ! -f "$STUB_DIR/request.args" ]
+    assert_revoked_locally_only
+}
+
+# Takes the namespace as a JSON value, so null can be told apart from "null"
+assert_revoke_skips_removal_for_namespace() {
+    create_uploaded_key
+    jq -n --arg challenge "$CHALLENGE" --argjson namespace "$1" \
+        '{"challenge":$challenge,"namespace":$namespace}' > "$STUB_DIR/challenge.response"
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Warning: key server returned an invalid namespace in the delete challenge; skipping server removal"* ]]
+    [[ "$output" != *"Signing delete challenge"* ]]
+    [ ! -f "$STUB_DIR/request.args" ]
+    assert_revoked_locally_only
+}
+
+@test "revoke skips the server removal when the challenge namespace is empty" {
+    assert_revoke_skips_removal_for_namespace '""'
+}
+
+@test "revoke skips the server removal when the challenge namespace is null" {
+    assert_revoke_skips_removal_for_namespace 'null'
 }
 
 # ---------------------------------------------------------------------------
