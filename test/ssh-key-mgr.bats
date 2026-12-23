@@ -452,6 +452,12 @@ create_uploaded_key() {
     use_stub_key_server
 }
 
+assert_revoked_locally_only() {
+    [ -f "$KEY_ID_FILE" ]
+    [ ! -f "$HOME/.ssh/id_rm.example.com" ]
+    [ -f "$HOME/.ssh/old/id_rm.example.com.revoked" ]
+}
+
 @test "revoke pipes the signed delete request to curl and removes the key id" {
     create_uploaded_key
     run "$SCRIPT" revoke --host rm.example.com --user testuser
@@ -470,8 +476,7 @@ create_uploaded_key() {
     run "$SCRIPT" revoke --host rm.example.com --user testuser
     [ "$status" -eq 0 ]
     [[ "$output" == *"(HTTP 500): server broke"* ]]
-    [ -f "$KEY_ID_FILE" ]
-    [ -f "$HOME/.ssh/old/id_rm.example.com.revoked" ]
+    assert_revoked_locally_only
 }
 
 @test "revoke still revokes locally when the removal request fails in curl" {
@@ -480,8 +485,7 @@ create_uploaded_key() {
     run "$SCRIPT" revoke --host rm.example.com --user testuser
     [ "$status" -eq 0 ]
     [[ "$output" == *"to remove key for rm.example.com failed (curl exit code 26)"* ]]
-    [ -f "$KEY_ID_FILE" ]
-    [ -f "$HOME/.ssh/old/id_rm.example.com.revoked" ]
+    assert_revoked_locally_only
 }
 
 @test "revoke still revokes locally when the challenge request fails in curl" {
@@ -491,8 +495,7 @@ create_uploaded_key() {
     [ "$status" -eq 0 ]
     [[ "$output" == *"curl request to http://keyserver.invalid failed (curl exit code 7)"* ]]
     [ ! -f "$STUB_DIR/request.args" ]
-    [ -f "$KEY_ID_FILE" ]
-    [ -f "$HOME/.ssh/old/id_rm.example.com.revoked" ]
+    assert_revoked_locally_only
 }
 
 # Takes the namespace as a JSON value, so null can be told apart from "null"
@@ -505,9 +508,7 @@ assert_revoke_skips_removal_for_namespace() {
     [[ "$output" == *"Warning: key server returned an invalid namespace in the delete challenge; skipping server removal"* ]]
     [[ "$output" != *"Signing delete challenge"* ]]
     [ ! -f "$STUB_DIR/request.args" ]
-    [ -f "$KEY_ID_FILE" ]
-    [ ! -f "$HOME/.ssh/id_rm.example.com" ]
-    [ -f "$HOME/.ssh/old/id_rm.example.com.revoked" ]
+    assert_revoked_locally_only
 }
 
 @test "revoke skips the server removal when the challenge namespace is empty" {
