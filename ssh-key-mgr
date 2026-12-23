@@ -815,7 +815,7 @@ upload_to_key_server() {
   UPL_TMP=$(mktemp)
   printf '%s' "$UPL_CHALLENGE" > "$UPL_TMP"
   if ! ssh-keygen -Y sign -f "$UPL_PRIVATE_KEY" -n "$UPL_NAMESPACE" "$UPL_TMP" >/dev/null 2>&1; then
-    rm -f "$UPL_TMP"
+    rm -f "$UPL_TMP" "${UPL_TMP}.sig"
     die "ssh-keygen sign failed for $UPL_KEY_HOST"
   fi
   UPL_SIGNATURE=$(cat "${UPL_TMP}.sig")

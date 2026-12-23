@@ -416,6 +416,31 @@ assert_request_signs_challenge() {
     [ ! -f "$STUB_DIR/request.args" ]
 }
 
+@test "upload leaves no temp files when signing fails after writing a partial signature" {
+    "$SCRIPT" create --host up.example.com --comment "Upload test"
+    use_stub_key_server
+    # Signs nothing: leaves a partial signature beside the file to sign, which
+    # is the last argument, and records its path to show where it was written
+    cat > "$STUB_DIR/bin/ssh-keygen" <<'STUB'
+#!/bin/sh
+for ARG in "$@"; do
+    SIGN_FILE=$ARG
+done
+echo "partial" > "$SIGN_FILE.sig"
+echo "$SIGN_FILE.sig" > "$STUB_DIR/partial-signature.path"
+exit 1
+STUB
+    chmod +x "$STUB_DIR/bin/ssh-keygen"
+    export TMPDIR="$BATS_TEST_TMPDIR/tmp"
+    mkdir -p "$TMPDIR"
+    run "$SCRIPT" upload --host up.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"ssh-keygen sign failed for up.example.com"* ]]
+    [[ "$(cat "$STUB_DIR/partial-signature.path")" == "$TMPDIR/"* ]]
+    [ -z "$(ls -A "$TMPDIR")" ]
+    [ ! -f "$STUB_DIR/request.args" ]
+}
+
 # ---------------------------------------------------------------------------
 # key server removal (through revoke)
 # ---------------------------------------------------------------------------
