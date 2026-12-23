@@ -719,6 +719,10 @@ remove_from_key_server() {
     info "Warning: key server returned invalid delete challenge — skipping server removal"
     return 0
   fi
+  if [ -z "$RMV_NAMESPACE" ] || [ "$RMV_NAMESPACE" = "null" ]; then
+    info "Warning: key server returned an invalid namespace in the delete challenge; skipping server removal"
+    return 0
+  fi
 
   info "Signing delete challenge..."
   RMV_TMP=$(mktemp)

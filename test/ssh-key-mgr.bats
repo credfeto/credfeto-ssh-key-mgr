@@ -475,6 +475,29 @@ create_uploaded_key() {
     [ -f "$HOME/.ssh/old/id_rm.example.com.revoked" ]
 }
 
+# Takes the namespace as a JSON value, so null can be told apart from "null"
+assert_revoke_skips_removal_for_namespace() {
+    create_uploaded_key
+    jq -n --arg challenge "$CHALLENGE" --argjson namespace "$1" \
+        '{"challenge":$challenge,"namespace":$namespace}' > "$STUB_DIR/challenge.response"
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Warning: key server returned an invalid namespace in the delete challenge; skipping server removal"* ]]
+    [[ "$output" != *"Signing delete challenge"* ]]
+    [ ! -f "$STUB_DIR/request.args" ]
+    [ -f "$KEY_ID_FILE" ]
+    [ ! -f "$HOME/.ssh/id_rm.example.com" ]
+    [ -f "$HOME/.ssh/old/id_rm.example.com.revoked" ]
+}
+
+@test "revoke skips the server removal when the challenge namespace is empty" {
+    assert_revoke_skips_removal_for_namespace '""'
+}
+
+@test "revoke skips the server removal when the challenge namespace is null" {
+    assert_revoke_skips_removal_for_namespace 'null'
+}
+
 # ---------------------------------------------------------------------------
 # audit
 # ---------------------------------------------------------------------------
