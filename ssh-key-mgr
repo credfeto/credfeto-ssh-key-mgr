@@ -700,7 +700,7 @@ remove_from_key_server() {
 
   info "Fetching delete challenge for $RMV_HOST/$RMV_USER..."
   if ! http_request "$KEYS_SERVER_URL/keys/$RMV_HOST/$RMV_USER/$RMV_KEY_ID/challenge"; then
-    info "Warning: curl request to $KEYS_SERVER_URL failed (curl exit code $HTTP_RC) — skipping server removal"
+    info "Warning: curl request to $KEYS_SERVER_URL failed (curl exit code $HTTP_RC); skipping server removal"
     return 0
   fi
   case "$HTTP_STATUS" in
