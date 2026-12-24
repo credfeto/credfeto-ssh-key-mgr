@@ -726,14 +726,19 @@ remove_from_key_server() {
 
   info "Signing delete challenge..."
   RMV_TMP=$(mktemp)
+  trap 'rm -f "$RMV_TMP" "${RMV_TMP}.sig"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   printf '%s' "$RMV_CHALLENGE" > "$RMV_TMP"
   if ! ssh-keygen -Y sign -f "$RMV_PRIVATE_KEY" -n "$RMV_NAMESPACE" "$RMV_TMP" >/dev/null 2>&1; then
     rm -f "$RMV_TMP" "${RMV_TMP}.sig"
+    trap - EXIT INT TERM
     info "Warning: ssh-keygen sign failed for $RMV_HOST; skipping server removal"
     return 0
   fi
   RMV_SIGNATURE=$(cat "${RMV_TMP}.sig")
   rm -f "$RMV_TMP" "${RMV_TMP}.sig"
+  trap - EXIT INT TERM
 
   if [ -z "$RMV_SIGNATURE" ]; then
     info "Warning: ssh-keygen produced empty signature for $RMV_HOST; skipping server removal"
@@ -813,13 +818,18 @@ upload_to_key_server() {
 
   info "Signing challenge..."
   UPL_TMP=$(mktemp)
+  trap 'rm -f "$UPL_TMP" "${UPL_TMP}.sig"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   printf '%s' "$UPL_CHALLENGE" > "$UPL_TMP"
   if ! ssh-keygen -Y sign -f "$UPL_PRIVATE_KEY" -n "$UPL_NAMESPACE" "$UPL_TMP" >/dev/null 2>&1; then
     rm -f "$UPL_TMP" "${UPL_TMP}.sig"
+    trap - EXIT INT TERM
     die "ssh-keygen sign failed for $UPL_KEY_HOST"
   fi
   UPL_SIGNATURE=$(cat "${UPL_TMP}.sig")
   rm -f "$UPL_TMP" "${UPL_TMP}.sig"
+  trap - EXIT INT TERM
 
   [ -z "$UPL_SIGNATURE" ] && die "ssh-keygen produced an empty signature for $UPL_KEY_HOST"
 
