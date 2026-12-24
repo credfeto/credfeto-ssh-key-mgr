@@ -3,6 +3,9 @@
 # Tests for ssh-key-mgr; uses a temporary directory as $HOME so
 # the real ~/.ssh is never touched.
 
+# bats `run` sets status/output in the test's own scope; shellcheck misreads the @test blocks as subshells
+# shellcheck disable=SC2030,SC2031
+
 bats_require_minimum_version 1.5.0
 
 SCRIPT="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)/ssh-key-mgr"
