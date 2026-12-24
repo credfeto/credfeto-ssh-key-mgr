@@ -39,6 +39,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - curl failures report curl's exit code instead of saying the server could not be reached (#75)
 - revoke and rotate warn and skip server removal when the delete challenge has no namespace (#78)
 - a failed signing during upload no longer leaves a signature temp file behind (#79)
+- Challenge temp files are removed when the passphrase prompt is interrupted
 ### Changed
 - die() must output to stderr so error messages are not swallowed by stdout pipelines
 - Replaced bare echo/printf calls with die/success/info output helpers for consistent output
