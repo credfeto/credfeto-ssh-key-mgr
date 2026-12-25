@@ -314,7 +314,7 @@ create_ssh_key() {
   if [ -f "$PUBLIC_KEY_FILENAME" ]; then
     cat "$PUBLIC_KEY_FILENAME"
     if [ -n "$KEYS_SERVER_URL" ]; then
-      (upload_to_key_server "$HOST" "$REMOTE_USER") || info "Warning: key server upload failed; key was created locally"
+      (upload_to_key_server "$HOST" "$REMOTE_USER") || warn "Warning: key server upload failed; key was created locally"
     else
       info "KEYS_SERVER_URL not set; skipping key server upload"
     fi
@@ -464,7 +464,7 @@ rotate_ssh_key() {
   if [ -f "$PUBLIC_KEY_FILENAME" ]; then
     cat "$PUBLIC_KEY_FILENAME"
     if [ -n "$KEYS_SERVER_URL" ]; then
-      (upload_to_key_server "$HOST_FILE_HOST" "$REMOTE_USER") || info "Warning: key server upload failed; key was rotated locally"
+      (upload_to_key_server "$HOST_FILE_HOST" "$REMOTE_USER") || warn "Warning: key server upload failed; key was rotated locally"
     else
       info "KEYS_SERVER_URL not set; skipping key server upload"
     fi
@@ -707,20 +707,20 @@ remove_from_key_server() {
   RMV_HOST=$1
 
   if [ -z "$KEYS_SERVER_URL" ]; then
-    info "Warning: KEYS_SERVER_URL not set; skipping server removal"
+    warn "Warning: KEYS_SERVER_URL not set; skipping server removal"
     return 0
   fi
   if ! command -v curl >/dev/null 2>&1; then
-    info "Warning: curl not found; skipping server removal"
+    warn "Warning: curl not found; skipping server removal"
     return 0
   fi
   if ! command -v jq >/dev/null 2>&1; then
-    info "Warning: jq not found; skipping server removal"
+    warn "Warning: jq not found; skipping server removal"
     return 0
   fi
 
   if [ ! -f "$SSH_KEY_DIR/id_${RMV_HOST}.keyserver-id" ]; then
-    info "Warning: no keyId stored for $RMV_HOST; skipping server removal"
+    warn "Warning: no keyId stored for $RMV_HOST; skipping server removal"
     return 0
   fi
 
@@ -747,13 +747,13 @@ delete_from_key_server() {
 
   info "Fetching delete challenge for $RMV_HOST/$RMV_USER..."
   if ! http_request "$KEYS_SERVER_URL/keys/$RMV_HOST/$RMV_USER/$RMV_KEY_ID/challenge"; then
-    info "Warning: curl request to $KEYS_SERVER_URL failed (curl exit code $HTTP_RC); skipping server removal"
+    warn "Warning: curl request to $KEYS_SERVER_URL failed (curl exit code $HTTP_RC); skipping server removal"
     return 1
   fi
   case "$HTTP_STATUS" in
     2??) ;;
     *)
-      info "Warning: failed to fetch delete challenge (HTTP $HTTP_STATUS)$(http_error_suffix); skipping server removal"
+      warn "Warning: failed to fetch delete challenge (HTTP $HTTP_STATUS)$(http_error_suffix); skipping server removal"
       return 1
       ;;
   esac
@@ -763,16 +763,16 @@ delete_from_key_server() {
   RMV_NAMESPACE=$(printf '%s' "$RMV_CHALLENGE_JSON" | jq -r '.namespace')
 
   if [ -z "$RMV_CHALLENGE" ] || [ "$RMV_CHALLENGE" = "null" ]; then
-    info "Warning: key server returned invalid delete challenge; skipping server removal"
+    warn "Warning: key server returned invalid delete challenge; skipping server removal"
     return 1
   fi
   if [ -z "$RMV_NAMESPACE" ] || [ "$RMV_NAMESPACE" = "null" ]; then
-    info "Warning: key server returned an invalid namespace in the delete challenge; skipping server removal"
+    warn "Warning: key server returned an invalid namespace in the delete challenge; skipping server removal"
     return 1
   fi
 
   if ! is_accepted_key_server_namespace "$RMV_NAMESPACE"; then
-    info "Warning: key server returned an unexpected namespace in the delete challenge; skipping server removal"
+    warn "Warning: key server returned an unexpected namespace in the delete challenge; skipping server removal"
     return 1
   fi
 
@@ -785,7 +785,7 @@ delete_from_key_server() {
   if ! ssh-keygen -Y sign -f "$RMV_PRIVATE_KEY" -n "$RMV_NAMESPACE" "$RMV_TMP" >/dev/null 2>&1; then
     rm -f "$RMV_TMP" "${RMV_TMP}.sig"
     trap - EXIT INT TERM
-    info "Warning: ssh-keygen sign failed for $RMV_HOST; skipping server removal"
+    warn "Warning: ssh-keygen sign failed for $RMV_HOST; skipping server removal"
     return 1
   fi
   RMV_SIGNATURE=$(cat "${RMV_TMP}.sig")
@@ -793,7 +793,7 @@ delete_from_key_server() {
   trap - EXIT INT TERM
 
   if [ -z "$RMV_SIGNATURE" ]; then
-    info "Warning: ssh-keygen produced empty signature for $RMV_HOST; skipping server removal"
+    warn "Warning: ssh-keygen produced empty signature for $RMV_HOST; skipping server removal"
     return 1
   fi
 
@@ -806,13 +806,13 @@ delete_from_key_server() {
   if ! http_request_with_body "$RMV_BODY" -X DELETE \
         -H 'Content-Type: application/json' \
         "$KEYS_SERVER_URL/keys/$RMV_HOST/$RMV_USER/$RMV_KEY_ID"; then
-    info "Warning: curl request to $KEYS_SERVER_URL to remove key for $RMV_HOST failed (curl exit code $HTTP_RC)"
+    warn "Warning: curl request to $KEYS_SERVER_URL to remove key for $RMV_HOST failed (curl exit code $HTTP_RC)"
     return 1
   fi
   case "$HTTP_STATUS" in
     2??) ;;
     *)
-      info "Warning: failed to remove key from server for $RMV_HOST (HTTP $HTTP_STATUS)$(http_error_suffix)"
+      warn "Warning: failed to remove key from server for $RMV_HOST (HTTP $HTTP_STATUS)$(http_error_suffix)"
       return 1
       ;;
   esac
