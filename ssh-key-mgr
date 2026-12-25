@@ -36,6 +36,12 @@
 #  ** Moves the old key into .ssh/old/<key>
 #
 #
+# Retry removing retired keys from the key server when rotate or revoke could
+# not remove them
+#
+#   ssh-key-mgr retry-removal --host <host> [--user <user>]
+#
+#
 # Show the public key for a host
 #
 #   ssh-key-mgr show --host <host>
@@ -438,15 +444,18 @@ rotate_ssh_key() {
   [ "$SKIP_PASSWORD" -eq "1" ] && ssh-keygen -a "$SSH_KEY_ROUNDS" -t "$SSH_KEY_ALGORITHM" -C "$COMMENT" -P "" -f "$PRIVATE_KEY_FILENAME.new"
   [ "$SKIP_PASSWORD" -eq "0" ] && ssh-keygen -a "$SSH_KEY_ROUNDS" -t "$SSH_KEY_ALGORITHM" -C "$COMMENT" -f "$PRIVATE_KEY_FILENAME.new"
 
+  REMOVAL_FAILED=0
   if [ -f "$PRIVATE_KEY_FILENAME.new" ] && [ -f "$PRIVATE_KEY_FILENAME.new.pub" ]; then
     [ -d "$SSH_KEY_DIR/old" ] || mkdir -p "$SSH_KEY_DIR/old"
 
     # Remove old key from server before moving it; signing requires the key to still be in place
-    remove_from_key_server "$HOST_FILE_HOST" "$REMOTE_USER" "$PRIVATE_KEY_FILENAME"
+    remove_from_key_server "$HOST_FILE_HOST" "$REMOTE_USER" "$PRIVATE_KEY_FILENAME" || REMOVAL_FAILED=1
 
     # Backup old key files so can recover if needed although this really should be killed for security
-    mv -f "$PUBLIC_KEY_FILENAME" "$SSH_KEY_DIR/old/$KEY_BASE_NAME.old.pub"
-    mv -f "$PRIVATE_KEY_FILENAME" "$SSH_KEY_DIR/old/$KEY_BASE_NAME.old"
+    RETIRED_STEM=$(retired_key_stem "$KEY_BASE_NAME" old)
+    mv -f "$PUBLIC_KEY_FILENAME" "$RETIRED_STEM.pub"
+    mv -f "$PRIVATE_KEY_FILENAME" "$RETIRED_STEM"
+    [ "$REMOVAL_FAILED" -eq 1 ] && keep_key_id_for_retry "$KEY_BASE_NAME" "$RETIRED_STEM"
 
     mv -f "$PRIVATE_KEY_FILENAME.new.pub" "$PUBLIC_KEY_FILENAME"
     mv -f "$PRIVATE_KEY_FILENAME.new" "$PRIVATE_KEY_FILENAME"
@@ -460,6 +469,9 @@ rotate_ssh_key() {
       info "KEYS_SERVER_URL not set; skipping key server upload"
     fi
   fi
+
+  [ "$REMOVAL_FAILED" -eq 1 ] && die_key_still_on_server "$HOST_FILE_HOST" "$RETIRED_STEM" "$REMOTE_USER"
+  return 0
 }
 
 ###############################################################################
@@ -501,11 +513,14 @@ revoke_ssh_key()
   [ ! -f "$PUBLIC_KEY_FILENAME" ] && die "Public key does not exist: $PUBLIC_KEY_FILENAME"
 
   # Remove from server before moving key files; signing requires the key to still be in place
-  remove_from_key_server "$HOST_FILE_HOST" "$REMOTE_USER" "$PRIVATE_KEY_FILENAME"
+  REMOVAL_FAILED=0
+  remove_from_key_server "$HOST_FILE_HOST" "$REMOTE_USER" "$PRIVATE_KEY_FILENAME" || REMOVAL_FAILED=1
 
   [ -d "$SSH_KEY_DIR/old" ] || mkdir -p "$SSH_KEY_DIR/old"
-  mv -f "$PRIVATE_KEY_FILENAME" "$SSH_KEY_DIR/old/$KEY_BASE_NAME.revoked"
-  mv -f "$PUBLIC_KEY_FILENAME" "$SSH_KEY_DIR/old/$KEY_BASE_NAME.revoked.pub"
+  RETIRED_STEM=$(retired_key_stem "$KEY_BASE_NAME" revoked)
+  mv -f "$PRIVATE_KEY_FILENAME" "$RETIRED_STEM"
+  mv -f "$PUBLIC_KEY_FILENAME" "$RETIRED_STEM.pub"
+  [ "$REMOVAL_FAILED" -eq 1 ] && keep_key_id_for_retry "$KEY_BASE_NAME" "$RETIRED_STEM"
 
   # Backup Hosts file
   cp -f "$SSH_HOSTS_FILE" "$SSH_HOSTS_FILE.old"
@@ -537,7 +552,8 @@ revoke_ssh_key()
   done < "$SSH_HOSTS_FILE.old";
   } > "$SSH_HOSTS_FILE"
 
-
+  [ "$REMOVAL_FAILED" -eq 1 ] && die_key_still_on_server "$HOST_FILE_HOST" "$RETIRED_STEM" "$REMOTE_USER"
+  return 0
 }
 
 ###############################################################################
@@ -678,17 +694,17 @@ is_accepted_key_server_namespace() {
 
 ###############################################################################
 # remove_from_key_server
-# Soft-failure helper: removes a key from the key server using challenge-response.
-# If KEYS_SERVER_URL is unset, curl/jq missing, or .keyserver-id absent, emits
-# a warning and returns 0 so the local operation is never blocked.
-# Args: REMOVE_HOST        - API {host} segment
+# Removes a host's current key from the key server using challenge-response.
+# Returns 0 when the key was removed, or when there is nothing this tool can
+# do (KEYS_SERVER_URL unset, curl/jq missing, no .keyserver-id stored), so
+# the local operation is never blocked. Returns 1 when the removal failed and
+# the key is still on the server; the .keyserver-id file is then left in place.
+# Args: REMOVE_HOST        - API {host} segment and key file stem
 #       REMOVE_USER        - API {user} segment
 #       REMOVE_PRIVATE_KEY - path to private key used to sign the challenge
 ###############################################################################
 remove_from_key_server() {
   RMV_HOST=$1
-  RMV_USER=$2
-  RMV_PRIVATE_KEY=$3
 
   if [ -z "$KEYS_SERVER_URL" ]; then
     info "Warning: KEYS_SERVER_URL not set; skipping server removal"
@@ -703,23 +719,42 @@ remove_from_key_server() {
     return 0
   fi
 
-  RMV_KEY_ID_FILE="$SSH_KEY_DIR/id_${RMV_HOST}.keyserver-id"
-  if [ ! -f "$RMV_KEY_ID_FILE" ]; then
+  if [ ! -f "$SSH_KEY_DIR/id_${RMV_HOST}.keyserver-id" ]; then
     info "Warning: no keyId stored for $RMV_HOST; skipping server removal"
     return 0
   fi
+
+  delete_from_key_server "$RMV_HOST" "$2" "$SSH_KEY_DIR/id_${RMV_HOST}.keyserver-id" "$3"
+}
+
+###############################################################################
+# delete_from_key_server
+# Deletes the key whose id is stored in KEY_ID_FILE from the key server,
+# signing the delete challenge with PRIVATE_KEY. Removes KEY_ID_FILE and
+# returns 0 on success; warns and returns 1 on any failure, keeping
+# KEY_ID_FILE so the removal can be retried.
+# Args: DELETE_HOST        - API {host} segment
+#       DELETE_USER        - API {user} segment
+#       DELETE_KEY_ID_FILE - file holding the key server's id for the key
+#       DELETE_PRIVATE_KEY - path to private key used to sign the challenge
+###############################################################################
+delete_from_key_server() {
+  RMV_HOST=$1
+  RMV_USER=$2
+  RMV_KEY_ID_FILE=$3
+  RMV_PRIVATE_KEY=$4
   RMV_KEY_ID=$(cat "$RMV_KEY_ID_FILE")
 
   info "Fetching delete challenge for $RMV_HOST/$RMV_USER..."
   if ! http_request "$KEYS_SERVER_URL/keys/$RMV_HOST/$RMV_USER/$RMV_KEY_ID/challenge"; then
     info "Warning: curl request to $KEYS_SERVER_URL failed (curl exit code $HTTP_RC); skipping server removal"
-    return 0
+    return 1
   fi
   case "$HTTP_STATUS" in
     2??) ;;
     *)
       info "Warning: failed to fetch delete challenge (HTTP $HTTP_STATUS)$(http_error_suffix); skipping server removal"
-      return 0
+      return 1
       ;;
   esac
   RMV_CHALLENGE_JSON=$HTTP_BODY
@@ -729,16 +764,16 @@ remove_from_key_server() {
 
   if [ -z "$RMV_CHALLENGE" ] || [ "$RMV_CHALLENGE" = "null" ]; then
     info "Warning: key server returned invalid delete challenge; skipping server removal"
-    return 0
+    return 1
   fi
   if [ -z "$RMV_NAMESPACE" ] || [ "$RMV_NAMESPACE" = "null" ]; then
     info "Warning: key server returned an invalid namespace in the delete challenge; skipping server removal"
-    return 0
+    return 1
   fi
 
   if ! is_accepted_key_server_namespace "$RMV_NAMESPACE"; then
     info "Warning: key server returned an unexpected namespace in the delete challenge; skipping server removal"
-    return 0
+    return 1
   fi
 
   info "Signing delete challenge..."
@@ -751,7 +786,7 @@ remove_from_key_server() {
     rm -f "$RMV_TMP" "${RMV_TMP}.sig"
     trap - EXIT INT TERM
     info "Warning: ssh-keygen sign failed for $RMV_HOST; skipping server removal"
-    return 0
+    return 1
   fi
   RMV_SIGNATURE=$(cat "${RMV_TMP}.sig")
   rm -f "$RMV_TMP" "${RMV_TMP}.sig"
@@ -759,7 +794,7 @@ remove_from_key_server() {
 
   if [ -z "$RMV_SIGNATURE" ]; then
     info "Warning: ssh-keygen produced empty signature for $RMV_HOST; skipping server removal"
-    return 0
+    return 1
   fi
 
   info "Removing key from $KEYS_SERVER_URL..."
@@ -768,21 +803,135 @@ remove_from_key_server() {
     --arg signature "$RMV_SIGNATURE" \
     '{"challenge":$challenge,"signature":$signature}')
 
-  if http_request_with_body "$RMV_BODY" -X DELETE \
+  if ! http_request_with_body "$RMV_BODY" -X DELETE \
         -H 'Content-Type: application/json' \
         "$KEYS_SERVER_URL/keys/$RMV_HOST/$RMV_USER/$RMV_KEY_ID"; then
-    case "$HTTP_STATUS" in
-      2??)
-        rm -f "$RMV_KEY_ID_FILE"
-        success "Removed key for $RMV_HOST from key server"
+    info "Warning: curl request to $KEYS_SERVER_URL to remove key for $RMV_HOST failed (curl exit code $HTTP_RC)"
+    return 1
+  fi
+  case "$HTTP_STATUS" in
+    2??) ;;
+    *)
+      info "Warning: failed to remove key from server for $RMV_HOST (HTTP $HTTP_STATUS)$(http_error_suffix)"
+      return 1
+      ;;
+  esac
+
+  rm -f "$RMV_KEY_ID_FILE"
+  success "Removed key for $RMV_HOST from key server"
+}
+
+###############################################################################
+# retired_key_stem
+# Prints a path in ~/.ssh/old for a key being retired, such as
+# old/id_<host>.old, that no retired private key, public key or saved key id
+# uses yet. Never reusing a name keeps each saved key id paired with the
+# private key that can sign its removal.
+# Args: KEY_BASE_NAME - id_<host>
+#       KIND          - old (rotate) or revoked (revoke)
+###############################################################################
+retired_key_stem() {
+  RET_STEM="$SSH_KEY_DIR/old/$1.$2"
+  if is_free_retired_key_stem "$RET_STEM"; then
+    printf '%s' "$RET_STEM"
+    return 0
+  fi
+
+  # Only digits, T, Z and - so retry-removal can tell the suffix from a host name
+  RET_STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+  RET_CANDIDATE="$RET_STEM.$RET_STAMP"
+  RET_COUNT=1
+  while ! is_free_retired_key_stem "$RET_CANDIDATE"; do
+    RET_COUNT=$((RET_COUNT + 1))
+    RET_CANDIDATE="$RET_STEM.$RET_STAMP-$RET_COUNT"
+  done
+  printf '%s' "$RET_CANDIDATE"
+}
+
+is_free_retired_key_stem() {
+  [ ! -e "$1" ] && [ ! -e "$1.pub" ] && [ ! -e "$1.keyserver-id" ]
+}
+
+# Accepts what follows id_<host>. in a name made by retired_key_stem
+is_retired_key_suffix() {
+  case "$1" in
+    old|revoked) return 0 ;;
+    old.*[!0-9TZ-]*|revoked.*[!0-9TZ-]*) return 1 ;;
+    old.?*|revoked.?*) return 0 ;;
+  esac
+  return 1
+}
+
+###############################################################################
+# keep_key_id_for_retry
+# After a failed removal, moves the host's key id beside the retired private
+# key, so uploading a replacement key cannot overwrite it.
+# Args: KEY_BASE_NAME - id_<host>
+#       RETIRED_STEM  - path the private key was retired to
+###############################################################################
+keep_key_id_for_retry() {
+  mv -f "$SSH_KEY_DIR/$1.keyserver-id" "$2.keyserver-id"
+}
+
+# Args: HOST, RETIRED_STEM, REMOTE_USER
+die_key_still_on_server() {
+  die "Retired key for $1 is still on the key server (key id saved in $2.keyserver-id); retry with: $PROG retry-removal --host $1 --user $3"
+}
+
+###############################################################################
+# retry_key_server_removal
+###############################################################################
+retry_key_server_removal() {
+  HOST=
+  REMOTE_USER=$USER
+  while [ $# -gt 0 ]; do
+    key="$1"
+    case $key in
+      -h|--host)
+        HOST="$2"
+        shift
+        shift
+        ;;
+      -u|--user)
+        REMOTE_USER="$2"
+        shift
+        shift
         ;;
       *)
-        info "Warning: failed to remove key from server for $RMV_HOST (HTTP $HTTP_STATUS)$(http_error_suffix)"
+        shift
         ;;
     esac
-  else
-    info "Warning: curl request to $KEYS_SERVER_URL to remove key for $RMV_HOST failed (curl exit code $HTTP_RC)"
-  fi
+  done
+
+  [ -z "$HOST" ] && die "--host not specified"
+  case "$HOST" in
+    */*) die "Invalid host: $HOST" ;;
+  esac
+  [ -z "$REMOTE_USER" ] && die "--user not specified and \$USER is not set"
+  [ -z "$KEYS_SERVER_URL" ] && die "KEYS_SERVER_URL is not set"
+  command -v curl >/dev/null 2>&1 || die "curl not found; install curl to use key server integration"
+  command -v jq   >/dev/null 2>&1 || die "jq not found; install jq to use key server integration"
+
+  RETRY_PREFIX="$SSH_KEY_DIR/old/id_$HOST."
+  RETRY_FOUND=0
+  RETRY_FAILED=0
+  for RETRY_KEY_ID_FILE in "$RETRY_PREFIX"*.keyserver-id; do
+    [ -f "$RETRY_KEY_ID_FILE" ] || continue
+    RETRY_PRIVATE_KEY=${RETRY_KEY_ID_FILE%.keyserver-id}
+    is_retired_key_suffix "${RETRY_PRIVATE_KEY#"$RETRY_PREFIX"}" || continue
+
+    RETRY_FOUND=1
+    if [ ! -f "$RETRY_PRIVATE_KEY" ]; then
+      warn "Warning: retired private key does not exist: $RETRY_PRIVATE_KEY"
+      RETRY_FAILED=1
+      continue
+    fi
+    delete_from_key_server "$HOST" "$REMOTE_USER" "$RETRY_KEY_ID_FILE" "$RETRY_PRIVATE_KEY" || RETRY_FAILED=1
+  done
+
+  [ "$RETRY_FOUND" -eq 0 ] && die "No retired key for $HOST is waiting for key server removal"
+  [ "$RETRY_FAILED" -eq 1 ] && die "A retired key for $HOST is still on the key server; retry with: $PROG retry-removal --host $HOST --user $REMOTE_USER"
+  success "Removed every retired key for $HOST from the key server"
 }
 
 ###############################################################################
@@ -964,6 +1113,8 @@ elif [ "$ACTION" = "import" ]; then
   import_ssh_key "$@"
 elif [ "$ACTION" = "upload" ]; then
   upload_ssh_key "$@"
+elif [ "$ACTION" = "retry-removal" ]; then
+  retry_key_server_removal "$@"
 elif [ "$ACTION" = "audit" ]; then
   audit_ssh_keys "$@"
 elif [ "$ACTION" = "help"  ] || [ "$ACTION" = "--?" ] || [ "$ACTION" = "--help" ]; then
@@ -983,6 +1134,8 @@ elif [ "$ACTION" = "help"  ] || [ "$ACTION" = "--?" ] || [ "$ACTION" = "--help" 
   example "$PROG use --host <host>"
   info "Upload an existing key to the key server (requires KEYS_SERVER_URL env var)"
   example "$PROG upload --host <host> [--user <user>]"
+  info "Retry removing keys that rotate or revoke left on the key server (requires KEYS_SERVER_URL env var)"
+  example "$PROG retry-removal --host <host> [--user <user>]"
   info "Audit the encryption details of all installed keys"
   example "$PROG audit"
 else

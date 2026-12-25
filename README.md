@@ -84,6 +84,8 @@ The old key files are retained in `~/.ssh/old/` so they can be recovered if need
 
 If `KEYS_SERVER_URL` is set and a `.keyserver-id` file exists for the host, the key is removed from the key server before the local files are moved. The key server step is skipped with a warning if `KEYS_SERVER_URL` is unset, `curl`/`jq` are unavailable, or no `.keyserver-id` file is present; the local revoke operation always completes.
 
+If the key server removal fails (a curl error, a non-2xx response, an invalid challenge or namespace, or a signing failure), the local revoke still completes, but the key ID is saved as `~/.ssh/old/id_<host>.revoked.keyserver-id` beside the revoked key and the command exits non-zero with the [`retry-removal`](#retry-removal) command to run.
+
 ### rotate
 
 Replace an existing host key with a freshly generated one. The old key pair is moved to `~/.ssh/old/` before the new key is written.
@@ -101,7 +103,24 @@ ssh-key-mgr rotate --host <host> --comment <comment> [--no-password] [--user <us
 
 After rotation the new public key is printed to stdout.
 
-If `KEYS_SERVER_URL` is set, the old key is removed from the key server (signed with the old private key, before it is moved) and the new key is uploaded. Each server step is skipped with a warning if it cannot complete; the local rotate operation always completes.
+If `KEYS_SERVER_URL` is set, the old key is removed from the key server (signed with the old private key, before it is moved) and the new key is uploaded. The upload is skipped with a warning if it cannot complete, and a failed removal is handled as described below; the local rotate operation always completes.
+
+If removing the old key from the key server fails, its key ID is saved as `~/.ssh/old/id_<host>.old.keyserver-id` beside the retired key, so the new key's ID cannot overwrite it, and the command exits non-zero with the [`retry-removal`](#retry-removal) command to run.
+
+### retry-removal
+
+Retry removing retired keys that `rotate` or `revoke` could not remove from the key server. Each saved key ID is removed with a delete request signed by the retired private key saved beside it, and the saved key ID is deleted once the server confirms the removal.
+
+```sh
+ssh-key-mgr retry-removal --host <host> [--user <user>]
+```
+
+| Option | Required | Description |
+| --- | --- | --- |
+| `--host <host>` | Yes | Host name in the retired key's file name (`id_<host>`), as shown in the `rotate` or `revoke` warning. |
+| `--user <user>` | No | User the key is registered under on the server. Defaults to `$USER`. |
+
+The `KEYS_SERVER_URL` environment variable must be set, and `curl` and `jq` must be installed. The command exits non-zero if no retired key for the host is waiting for removal, or if any removal fails; a failed removal keeps its saved key ID so it can be retried again.
 
 ### show
 
@@ -189,7 +208,11 @@ No options. The command also warns if a default `id_rsa` or `id_ed25519` key is 
 | `~/.ssh/old/id_<host>.old.pub` | Superseded public key after `rotate` |
 | `~/.ssh/old/id_<host>.revoked` | Revoked private key after `revoke` |
 | `~/.ssh/old/id_<host>.revoked.pub` | Revoked public key after `revoke` |
+| `~/.ssh/old/id_<host>.old.keyserver-id` | Key server ID of a rotated key that could not be removed from the key server |
+| `~/.ssh/old/id_<host>.revoked.keyserver-id` | Key server ID of a revoked key that could not be removed from the key server |
 | `~/.ssh/id_<host>.keyserver-id` | Key server UUID stored after a successful `upload` |
+
+When a retired key name is already in use, the new retired key, public key and saved key ID get a UTC timestamp suffix, such as `~/.ssh/old/id_<host>.old.20260101T120000Z`, so a retired key is never overwritten.
 
 ## Key Server Integration
 
@@ -201,7 +224,7 @@ export KEYS_SERVER_URL=https://keys.markridgwell.com
 
 The `upload` subcommand uses a challenge-response mechanism to prove possession of the private key before the server accepts the public key. It requires `curl` and `jq`.
 
-The key server's challenge names the namespace the challenge is signed in. `ssh-key-mgr` only signs in the `ssh-key-server-v1` namespace, or in the namespace given by the `KEYS_SERVER_NAMESPACE` environment variable when it is set, so a server cannot obtain a signature that is valid for another purpose (for example a git commit signature). An upload with any other namespace fails, and a revoke or rotate skips the server removal with a warning.
+The key server's challenge names the namespace the challenge is signed in. `ssh-key-mgr` only signs in the `ssh-key-server-v1` namespace, or in the namespace given by the `KEYS_SERVER_NAMESPACE` environment variable when it is set, so a server cannot obtain a signature that is valid for another purpose (for example a git commit signature). An upload with any other namespace fails, and a revoke or rotate does not sign the server removal, saves the key ID for `retry-removal` and exits non-zero.
 
 Once the key server is running and `KEYS_SERVER_URL` is set, `sshd` on each managed host can be configured to fetch authorised keys directly from the server:
 

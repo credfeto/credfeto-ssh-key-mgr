@@ -41,6 +41,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - revoke and rotate warn and skip server removal when the delete challenge has no namespace (#78)
 - a failed signing during upload no longer leaves a signature temp file behind (#79)
 - Challenge temp files are removed when the passphrase prompt is interrupted
+- rotate/revoke exit non-zero and keep the key id for retry-removal if key server removal fails (#81)
 ### Changed
 - die() must output to stderr so error messages are not swallowed by stdout pipelines
 - Replaced bare echo/printf calls with die/success/info output helpers for consistent output

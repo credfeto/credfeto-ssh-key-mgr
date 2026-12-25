@@ -27,32 +27,47 @@ teardown() {
 # The stub only reads stdin when told to with `--data-binary @-`, and records
 # whether stdin was a pipe, so a body sent any other way is not recorded.
 # Challenge requests and the upload/delete request are recorded separately.
+# A <kind>.<method>.{status,response,exit} file, such as request.DELETE.status,
+# overrides <kind>.<file> for that HTTP method only, and each request's args,
+# body and URLs are also recorded under <kind>.<method>.
 use_stub_key_server() {
     export STUB_DIR="$BATS_TEST_TMPDIR/stub"
     mkdir -p "$STUB_DIR/bin"
     cat > "$STUB_DIR/bin/curl" <<'STUB'
 #!/bin/sh
 KIND=request
+METHOD=GET
 PREVIOUS=
 READ_STDIN=0
 for ARG in "$@"; do
     case "$ARG" in
         http*challenge) KIND=challenge ;;
     esac
+    [ "$PREVIOUS" = "-X" ] && METHOD=$ARG
     [ "$PREVIOUS" = "--data-binary" ] && [ "$ARG" = "@-" ] && READ_STDIN=1
     PREVIOUS=$ARG
 done
+stub_file() {
+    if [ -f "$STUB_DIR/$KIND.$METHOD.$1" ]; then
+        printf '%s' "$STUB_DIR/$KIND.$METHOD.$1"
+    else
+        printf '%s' "$STUB_DIR/$KIND.$1"
+    fi
+}
 printf '%s\n' "$@" > "$STUB_DIR/$KIND.args"
+cp "$STUB_DIR/$KIND.args" "$STUB_DIR/$KIND.$METHOD.args"
+printf '%s\n' "$@" | grep '^http' >> "$STUB_DIR/$KIND.$METHOD.urls"
 if [ "$READ_STDIN" -eq 1 ]; then
     [ -p /dev/stdin ] && touch "$STUB_DIR/$KIND.piped"
     cat > "$STUB_DIR/$KIND.stdin"
+    cp "$STUB_DIR/$KIND.stdin" "$STUB_DIR/$KIND.$METHOD.stdin"
 fi
-if [ -f "$STUB_DIR/$KIND.exit" ]; then
+if [ -f "$(stub_file exit)" ]; then
     printf '\n000'
-    exit "$(cat "$STUB_DIR/$KIND.exit")"
+    exit "$(cat "$(stub_file exit)")"
 fi
-cat "$STUB_DIR/$KIND.response"
-printf '\n%s' "$(cat "$STUB_DIR/$KIND.status")"
+cat "$(stub_file response)"
+printf '\n%s' "$(cat "$(stub_file status)")"
 STUB
     chmod +x "$STUB_DIR/bin/curl"
     export PATH="$STUB_DIR/bin:$PATH"
@@ -463,14 +478,33 @@ STUB
 create_uploaded_key() {
     "$SCRIPT" create --host rm.example.com --comment "Removal test"
     KEY_ID_FILE="$HOME/.ssh/id_rm.example.com.keyserver-id"
+    REVOKED_KEY_ID_FILE="$HOME/.ssh/old/id_rm.example.com.revoked.keyserver-id"
+    ROTATED_KEY_ID_FILE="$HOME/.ssh/old/id_rm.example.com.old.keyserver-id"
     echo "key-123" > "$KEY_ID_FILE"
     use_stub_key_server
+    # The replacement key gets a different id, so the two ids can be told apart
+    echo '{"keyId":"key-456"}' > "$STUB_DIR/request.POST.response"
 }
 
-assert_revoked_locally_only() {
-    [ -f "$KEY_ID_FILE" ]
+RETRY_COMMAND="retry with: ssh-key-mgr retry-removal --host rm.example.com --user testuser"
+
+# Checks the last DELETE request was signed by the private key matching the
+# given public key, not just by some key
+assert_delete_signed_by() {
+    jq -j '.signature' "$STUB_DIR/request.DELETE.stdin" > "$STUB_DIR/delete.sig"
+    printf 'signer %s\n' "$(cut -d' ' -f1,2 "$1")" > "$STUB_DIR/allowed_signers"
+    printf '%s' "$CHALLENGE" | ssh-keygen -Y verify -f "$STUB_DIR/allowed_signers" \
+        -I signer -n ssh-key-server-v1 -s "$STUB_DIR/delete.sig"
+}
+
+assert_revoked_with_key_id_kept() {
+    [[ "$output" == *"Retired key for rm.example.com is still on the key server (key id saved in $REVOKED_KEY_ID_FILE)"* ]]
+    [[ "$output" == *"$RETRY_COMMAND"* ]]
+    [ ! -f "$KEY_ID_FILE" ]
+    [ "$(cat "$REVOKED_KEY_ID_FILE")" = "key-123" ]
     [ ! -f "$HOME/.ssh/id_rm.example.com" ]
     [ -f "$HOME/.ssh/old/id_rm.example.com.revoked" ]
+    run ! grep -q "Host rm.example.com" "$HOME/.ssh/config"
 }
 
 @test "revoke pipes the signed delete request to curl and removes the key id" {
@@ -482,35 +516,96 @@ assert_revoked_locally_only() {
     grep -qx "DELETE" "$STUB_DIR/request.args"
     grep -qx "http://keyserver.invalid/keys/rm.example.com/testuser/key-123" "$STUB_DIR/request.args"
     [ ! -f "$KEY_ID_FILE" ]
+    [ ! -f "$REVOKED_KEY_ID_FILE" ]
 }
 
-@test "revoke still revokes locally when the server rejects the removal" {
+@test "revoke without a stored key id skips the server removal and exits zero" {
+    "$SCRIPT" create --host rm.example.com --comment "Removal test"
+    use_stub_key_server
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no keyId stored for rm.example.com; skipping server removal"* ]]
+    [ ! -f "$STUB_DIR/request.args" ]
+    [ -z "$(find "$HOME/.ssh/old" -name '*.keyserver-id')" ]
+}
+
+@test "revoke exits non-zero and keeps the key id when the server rejects the removal" {
     create_uploaded_key
     echo 500 > "$STUB_DIR/request.status"
     echo "server broke" > "$STUB_DIR/request.response"
     run "$SCRIPT" revoke --host rm.example.com --user testuser
-    [ "$status" -eq 0 ]
+    [ "$status" -ne 0 ]
     [[ "$output" == *"(HTTP 500): server broke"* ]]
-    assert_revoked_locally_only
+    assert_revoked_with_key_id_kept
 }
 
-@test "revoke still revokes locally when the removal request fails in curl" {
+@test "revoke exits non-zero and keeps the key id when the removal request fails in curl" {
     create_uploaded_key
     echo 26 > "$STUB_DIR/request.exit"
     run "$SCRIPT" revoke --host rm.example.com --user testuser
-    [ "$status" -eq 0 ]
+    [ "$status" -ne 0 ]
     [[ "$output" == *"to remove key for rm.example.com failed (curl exit code 26)"* ]]
-    assert_revoked_locally_only
+    assert_revoked_with_key_id_kept
 }
 
-@test "revoke still revokes locally when the challenge request fails in curl" {
+@test "revoke exits non-zero and keeps the key id when the challenge request fails in curl" {
     create_uploaded_key
     echo 7 > "$STUB_DIR/challenge.exit"
     run "$SCRIPT" revoke --host rm.example.com --user testuser
-    [ "$status" -eq 0 ]
+    [ "$status" -ne 0 ]
     [[ "$output" == *"curl request to http://keyserver.invalid failed (curl exit code 7)"* ]]
     [ ! -f "$STUB_DIR/request.args" ]
-    assert_revoked_locally_only
+    assert_revoked_with_key_id_kept
+}
+
+@test "revoke exits non-zero and keeps the key id when the delete challenge is rejected" {
+    create_uploaded_key
+    echo 404 > "$STUB_DIR/challenge.status"
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"failed to fetch delete challenge (HTTP 404)"* ]]
+    [ ! -f "$STUB_DIR/request.args" ]
+    assert_revoked_with_key_id_kept
+}
+
+@test "revoke exits non-zero and keeps the key id when the delete challenge is missing" {
+    create_uploaded_key
+    echo '{"namespace":"ssh-key-server-v1"}' > "$STUB_DIR/challenge.response"
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"key server returned invalid delete challenge"* ]]
+    [ ! -f "$STUB_DIR/request.args" ]
+    assert_revoked_with_key_id_kept
+}
+
+@test "revoke exits non-zero and keeps the key id when signing the delete challenge fails" {
+    create_uploaded_key
+    printf '#!/bin/sh\nexit 1\n' > "$STUB_DIR/bin/ssh-keygen"
+    chmod +x "$STUB_DIR/bin/ssh-keygen"
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"ssh-keygen sign failed for rm.example.com"* ]]
+    [ ! -f "$STUB_DIR/request.args" ]
+    assert_revoked_with_key_id_kept
+}
+
+@test "revoke exits non-zero and keeps the key id when signing produces an empty signature" {
+    create_uploaded_key
+    # Signs nothing: writes an empty signature beside the file to sign, which is the last argument
+    cat > "$STUB_DIR/bin/ssh-keygen" <<'STUB'
+#!/bin/sh
+for ARG in "$@"; do
+    SIGN_FILE=$ARG
+done
+: > "$SIGN_FILE.sig"
+exit 0
+STUB
+    chmod +x "$STUB_DIR/bin/ssh-keygen"
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"ssh-keygen produced empty signature for rm.example.com"* ]]
+    [ ! -f "$STUB_DIR/request.args" ]
+    assert_revoked_with_key_id_kept
 }
 
 # Takes the namespace as a JSON value, so null can be told apart from "null"
@@ -519,11 +614,11 @@ assert_revoke_skips_removal_for_namespace() {
     jq -n --arg challenge "$CHALLENGE" --argjson namespace "$1" \
         '{"challenge":$challenge,"namespace":$namespace}' > "$STUB_DIR/challenge.response"
     run "$SCRIPT" revoke --host rm.example.com --user testuser
-    [ "$status" -eq 0 ]
+    [ "$status" -ne 0 ]
     [[ "$output" == *"Warning: key server returned an invalid namespace in the delete challenge; skipping server removal"* ]]
     [[ "$output" != *"Signing delete challenge"* ]]
     [ ! -f "$STUB_DIR/request.args" ]
-    assert_revoked_locally_only
+    assert_revoked_with_key_id_kept
 }
 
 @test "revoke skips the server removal when the challenge namespace is empty" {
@@ -539,11 +634,322 @@ assert_revoke_skips_removal_for_namespace() {
     jq -n --arg challenge "$CHALLENGE" \
         '{"challenge":$challenge,"namespace":"git"}' > "$STUB_DIR/challenge.response"
     run "$SCRIPT" revoke --host rm.example.com --user testuser
-    [ "$status" -eq 0 ]
+    [ "$status" -ne 0 ]
     [[ "$output" == *"Warning: key server returned an unexpected namespace in the delete challenge; skipping server removal"* ]]
     [[ "$output" != *"Signing delete challenge"* ]]
     [ ! -f "$STUB_DIR/request.args" ]
-    assert_revoked_locally_only
+    assert_revoked_with_key_id_kept
+}
+
+@test "revoke of a second key for the same host keeps the first revoked key and its key id" {
+    create_uploaded_key
+    echo 500 > "$STUB_DIR/request.DELETE.status"
+    FIRST_KEY=$(cat "$HOME/.ssh/id_rm.example.com.pub")
+    "$SCRIPT" revoke --host rm.example.com --user testuser || true
+    "$SCRIPT" create --host rm.example.com --comment "Second key"
+    echo "key-789" > "$KEY_ID_FILE"
+    SECOND_KEY=$(cat "$HOME/.ssh/id_rm.example.com.pub")
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [ "$(cat "$HOME/.ssh/old/id_rm.example.com.revoked.pub")" = "$FIRST_KEY" ]
+    [ "$(cat "$REVOKED_KEY_ID_FILE")" = "key-123" ]
+    SECOND_ID_FILE=$(find "$HOME/.ssh/old" -name 'id_rm.example.com.revoked.2*.keyserver-id')
+    [ "$(cat "$SECOND_ID_FILE")" = "key-789" ]
+    [ "$(cat "${SECOND_ID_FILE%.keyserver-id}.pub")" = "$SECOND_KEY" ]
+}
+
+# ---------------------------------------------------------------------------
+# key server removal (through rotate)
+# ---------------------------------------------------------------------------
+
+rotate_uploaded_key() {
+    "$SCRIPT" rotate --host rm.example.com --comment "Rotated" --no-password --user testuser
+}
+
+@test "rotate removes the old key with its own signature and stores the new key id" {
+    create_uploaded_key
+    OLD_KEY=$(cat "$HOME/.ssh/id_rm.example.com.pub")
+    run rotate_uploaded_key
+    [ "$status" -eq 0 ]
+    [ "$(cat "$STUB_DIR/request.DELETE.urls")" = "http://keyserver.invalid/keys/rm.example.com/testuser/key-123" ]
+    [ "$(cat "$HOME/.ssh/old/id_rm.example.com.old.pub")" = "$OLD_KEY" ]
+    assert_delete_signed_by "$HOME/.ssh/old/id_rm.example.com.old.pub"
+    [ "$(cat "$KEY_ID_FILE")" = "key-456" ]
+    [ ! -f "$ROTATED_KEY_ID_FILE" ]
+}
+
+@test "rotate exits non-zero and keeps the old key id apart from the new one when removal fails" {
+    create_uploaded_key
+    OLD_KEY=$(cat "$HOME/.ssh/id_rm.example.com.pub")
+    echo 500 > "$STUB_DIR/request.DELETE.status"
+    run rotate_uploaded_key
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Retired key for rm.example.com is still on the key server (key id saved in $ROTATED_KEY_ID_FILE)"* ]]
+    [[ "$output" == *"$RETRY_COMMAND"* ]]
+    [ "$(cat "$ROTATED_KEY_ID_FILE")" = "key-123" ]
+    [ "$(cat "$HOME/.ssh/old/id_rm.example.com.old.pub")" = "$OLD_KEY" ]
+    [ "$(cat "$KEY_ID_FILE")" = "key-456" ]
+    [ "$(cat "$HOME/.ssh/id_rm.example.com.pub")" != "$OLD_KEY" ]
+}
+
+@test "rotate exits zero without KEYS_SERVER_URL and saves no key id" {
+    "$SCRIPT" create --host rm.example.com --comment "Removal test"
+    run rotate_uploaded_key
+    [ "$status" -eq 0 ]
+    [ -z "$(find "$HOME/.ssh/old" -name '*.keyserver-id')" ]
+}
+
+@test "rotate twice with failed removals keeps each retired key paired with its key id" {
+    create_uploaded_key
+    FIRST_KEY=$(cat "$HOME/.ssh/id_rm.example.com.pub")
+    echo 500 > "$STUB_DIR/request.DELETE.status"
+    rotate_uploaded_key || true
+    SECOND_KEY=$(cat "$HOME/.ssh/id_rm.example.com.pub")
+    run rotate_uploaded_key
+    [ "$status" -ne 0 ]
+    [ "$(cat "$ROTATED_KEY_ID_FILE")" = "key-123" ]
+    [ "$(cat "$HOME/.ssh/old/id_rm.example.com.old.pub")" = "$FIRST_KEY" ]
+    SECOND_ID_FILE=$(find "$HOME/.ssh/old" -name 'id_rm.example.com.old.2*.keyserver-id')
+    [ "$(cat "$SECOND_ID_FILE")" = "key-456" ]
+    [ "$(cat "${SECOND_ID_FILE%.keyserver-id}.pub")" = "$SECOND_KEY" ]
+    [ -f "${SECOND_ID_FILE%.keyserver-id}" ]
+}
+
+@test "rotate three times in the same second with failed removals numbers the third retired key" {
+    create_uploaded_key
+    # Fixes only the retired key stamp; bats' own date calls still reach the real date
+    cat > "$STUB_DIR/bin/date" <<'STUB'
+#!/bin/sh
+if [ "$#" -eq 2 ] && [ "$1" = "-u" ] && [ "$2" = "+%Y%m%dT%H%M%SZ" ]; then
+    echo 20260101T120000Z
+    exit 0
+fi
+exec /bin/date "$@"
+STUB
+    chmod +x "$STUB_DIR/bin/date"
+    echo 500 > "$STUB_DIR/request.DELETE.status"
+    rotate_uploaded_key || true
+    rotate_uploaded_key || true
+    THIRD_KEY=$(cat "$HOME/.ssh/id_rm.example.com.pub")
+    run rotate_uploaded_key
+    [ "$status" -ne 0 ]
+    THIRD_STEM="$HOME/.ssh/old/id_rm.example.com.old.20260101T120000Z-2"
+    [ -f "$HOME/.ssh/old/id_rm.example.com.old.20260101T120000Z.keyserver-id" ]
+    [ -f "$THIRD_STEM" ]
+    [ "$(cat "$THIRD_STEM.pub")" = "$THIRD_KEY" ]
+    [ "$(cat "$THIRD_STEM.keyserver-id")" = "key-456" ]
+    rm "$STUB_DIR/request.DELETE.status" "$STUB_DIR/request.DELETE.urls"
+    run "$SCRIPT" retry-removal --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [ "$(wc -l < "$STUB_DIR/request.DELETE.urls")" -eq 3 ]
+    [ -z "$(find "$HOME/.ssh/old" -name '*.keyserver-id')" ]
+}
+
+@test "rotate after a failed removal removes the current key and leaves the saved key id alone" {
+    create_uploaded_key
+    FIRST_KEY=$(cat "$HOME/.ssh/id_rm.example.com.pub")
+    echo 500 > "$STUB_DIR/request.DELETE.status"
+    rotate_uploaded_key || true
+    rm "$STUB_DIR/request.DELETE.status" "$STUB_DIR/request.DELETE.urls"
+    run rotate_uploaded_key
+    [ "$status" -eq 0 ]
+    [ "$(cat "$STUB_DIR/request.DELETE.urls")" = "http://keyserver.invalid/keys/rm.example.com/testuser/key-456" ]
+    [ "$(cat "$ROTATED_KEY_ID_FILE")" = "key-123" ]
+    [ "$(cat "$HOME/.ssh/old/id_rm.example.com.old.pub")" = "$FIRST_KEY" ]
+}
+
+# ---------------------------------------------------------------------------
+# retry-removal
+# ---------------------------------------------------------------------------
+
+@test "retry-removal removes a revoked key with the revoked key's signature" {
+    create_uploaded_key
+    echo 500 > "$STUB_DIR/request.DELETE.status"
+    "$SCRIPT" revoke --host rm.example.com --user testuser || true
+    rm "$STUB_DIR/request.DELETE.status" "$STUB_DIR/request.DELETE.urls"
+    run "$SCRIPT" retry-removal --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Removed every retired key for rm.example.com from the key server"* ]]
+    [ "$(cat "$STUB_DIR/request.DELETE.urls")" = "http://keyserver.invalid/keys/rm.example.com/testuser/key-123" ]
+    assert_delete_signed_by "$HOME/.ssh/old/id_rm.example.com.revoked.pub"
+    [ ! -f "$REVOKED_KEY_ID_FILE" ]
+}
+
+@test "retry-removal removes a rotated key with the retired key's signature, not the current key's" {
+    create_uploaded_key
+    echo 500 > "$STUB_DIR/request.DELETE.status"
+    rotate_uploaded_key || true
+    rm "$STUB_DIR/request.DELETE.status" "$STUB_DIR/request.DELETE.urls"
+    run "$SCRIPT" retry-removal --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [ "$(cat "$STUB_DIR/request.DELETE.urls")" = "http://keyserver.invalid/keys/rm.example.com/testuser/key-123" ]
+    assert_delete_signed_by "$HOME/.ssh/old/id_rm.example.com.old.pub"
+    run ! assert_delete_signed_by "$HOME/.ssh/id_rm.example.com.pub"
+    [ ! -f "$ROTATED_KEY_ID_FILE" ]
+    [ "$(cat "$KEY_ID_FILE")" = "key-456" ]
+}
+
+@test "retry-removal removes every saved key id for the host" {
+    create_uploaded_key
+    echo 500 > "$STUB_DIR/request.DELETE.status"
+    rotate_uploaded_key || true
+    rotate_uploaded_key || true
+    rm "$STUB_DIR/request.DELETE.status" "$STUB_DIR/request.DELETE.urls"
+    run "$SCRIPT" retry-removal --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [ "$(sort "$STUB_DIR/request.DELETE.urls")" = "$(printf '%s\n' \
+        "http://keyserver.invalid/keys/rm.example.com/testuser/key-123" \
+        "http://keyserver.invalid/keys/rm.example.com/testuser/key-456")" ]
+    [ -z "$(find "$HOME/.ssh/old" -name '*.keyserver-id')" ]
+}
+
+@test "retry-removal exits non-zero and keeps the key id when the removal fails again" {
+    create_uploaded_key
+    echo 500 > "$STUB_DIR/request.DELETE.status"
+    "$SCRIPT" revoke --host rm.example.com --user testuser || true
+    run "$SCRIPT" retry-removal --host rm.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"A retired key for rm.example.com is still on the key server; $RETRY_COMMAND"* ]]
+    [ "$(cat "$REVOKED_KEY_ID_FILE")" = "key-123" ]
+}
+
+@test "retry-removal exits non-zero when the retired private key is missing" {
+    use_stub_key_server
+    mkdir -p "$HOME/.ssh/old"
+    echo "key-123" > "$HOME/.ssh/old/id_rm.example.com.old.keyserver-id"
+    run "$SCRIPT" retry-removal --host rm.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"retired private key does not exist: $HOME/.ssh/old/id_rm.example.com.old"* ]]
+    [ ! -f "$STUB_DIR/challenge.args" ]
+    [ -f "$HOME/.ssh/old/id_rm.example.com.old.keyserver-id" ]
+}
+
+@test "retry-removal exits non-zero when no key id is waiting for the host" {
+    use_stub_key_server
+    run "$SCRIPT" retry-removal --host rm.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"No retired key for rm.example.com is waiting for key server removal"* ]]
+}
+
+@test "retry-removal ignores key ids saved for a host whose name starts with the given host" {
+    use_stub_key_server
+    mkdir -p "$HOME/.ssh/old"
+    for STEM in id_a.b.old id_a.old.b.old id_a.revoked.b.revoked; do
+        touch "$HOME/.ssh/old/$STEM"
+        echo "key-123" > "$HOME/.ssh/old/$STEM.keyserver-id"
+    done
+    run "$SCRIPT" retry-removal --host a --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"No retired key for a is waiting for key server removal"* ]]
+    [ ! -f "$STUB_DIR/challenge.args" ]
+}
+
+@test "retry-removal without --host exits non-zero" {
+    use_stub_key_server
+    run "$SCRIPT" retry-removal --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "--host not specified" ]]
+}
+
+@test "retry-removal with an empty --host exits non-zero" {
+    use_stub_key_server
+    run "$SCRIPT" retry-removal --host "" --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "--host not specified" ]]
+}
+
+@test "retry-removal without KEYS_SERVER_URL exits non-zero" {
+    run "$SCRIPT" retry-removal --host rm.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "KEYS_SERVER_URL is not set" ]]
+}
+
+@test "retry-removal rejects a host containing a slash" {
+    use_stub_key_server
+    run "$SCRIPT" retry-removal --host "../rm.example.com" --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Invalid host: ../rm.example.com"* ]]
+    [ ! -f "$STUB_DIR/challenge.args" ]
+}
+
+# A saved key id for rm.example.com must never match these hosts
+assert_retry_removal_finds_nothing_for_host() {
+    create_uploaded_key
+    echo 500 > "$STUB_DIR/request.DELETE.status"
+    "$SCRIPT" revoke --host rm.example.com --user testuser || true
+    rm -f "$STUB_DIR/challenge.args"
+    run "$SCRIPT" retry-removal --host "$1" --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"No retired key for $1 is waiting for key server removal"* ]]
+    [ ! -f "$STUB_DIR/challenge.args" ]
+    [ -f "$REVOKED_KEY_ID_FILE" ]
+}
+
+@test "retry-removal treats a glob host literally" {
+    assert_retry_removal_finds_nothing_for_host '*'
+}
+
+@test "retry-removal treats a bracket glob host literally" {
+    assert_retry_removal_finds_nothing_for_host 'rm.example.co[m]'
+}
+
+@test "retry-removal handles a host with spaces" {
+    assert_retry_removal_finds_nothing_for_host 'rm example com'
+}
+
+@test "retry-removal handles a host with a leading dash" {
+    assert_retry_removal_finds_nothing_for_host '-rm.example.com'
+}
+
+@test "retry-removal skips an unknown argument without consuming the next one" {
+    use_stub_key_server
+    run "$SCRIPT" retry-removal --unknown --host rm.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"No retired key for rm.example.com is waiting for key server removal"* ]]
+}
+
+@test "retry-removal without --user exits non-zero when USER is not set" {
+    use_stub_key_server
+    run env -u USER "$SCRIPT" retry-removal --host rm.example.com
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"--user not specified and \$USER is not set"* ]]
+    [ ! -f "$STUB_DIR/challenge.args" ]
+}
+
+# A PATH holding only the commands the script runs before its key server tool checks, plus the given extra commands
+make_limited_path() {
+    LIMITED_BIN="$BATS_TEST_TMPDIR/limited-bin"
+    mkdir -p "$LIMITED_BIN"
+    # Sort order: alphabetical, ascending, case-insensitive
+    for COMMAND in basename chmod mkdir readlink; do
+        ln -s "$(command -v "$COMMAND")" "$LIMITED_BIN/$COMMAND"
+    done
+    for COMMAND in "$@"; do
+        printf '#!/bin/sh\nexit 0\n' > "$LIMITED_BIN/$COMMAND"
+        chmod +x "$LIMITED_BIN/$COMMAND"
+    done
+}
+
+@test "retry-removal exits non-zero when curl is not installed" {
+    export KEYS_SERVER_URL="http://keyserver.invalid"
+    make_limited_path jq
+    run env PATH="$LIMITED_BIN" "$SCRIPT" retry-removal --host rm.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"curl not found; install curl to use key server integration"* ]]
+}
+
+@test "retry-removal exits non-zero when jq is not installed" {
+    export KEYS_SERVER_URL="http://keyserver.invalid"
+    make_limited_path curl
+    run env PATH="$LIMITED_BIN" "$SCRIPT" retry-removal --host rm.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"jq not found; install jq to use key server integration"* ]]
+}
+
+@test "help lists retry-removal" {
+    run "$SCRIPT" help
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"retry-removal --host <host> [--user <user>]"* ]]
 }
 
 # ---------------------------------------------------------------------------
