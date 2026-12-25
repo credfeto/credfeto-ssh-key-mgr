@@ -201,6 +201,8 @@ export KEYS_SERVER_URL=https://keys.markridgwell.com
 
 The `upload` subcommand uses a challenge-response mechanism to prove possession of the private key before the server accepts the public key. It requires `curl` and `jq`.
 
+The key server's challenge names the namespace the challenge is signed in. `ssh-key-mgr` only signs in the `ssh-key-server-v1` namespace, or in the namespace given by the `KEYS_SERVER_NAMESPACE` environment variable when it is set, so a server cannot obtain a signature that is valid for another purpose (for example a git commit signature). An upload with any other namespace fails, and a revoke or rotate skips the server removal with a warning.
+
 Once the key server is running and `KEYS_SERVER_URL` is set, `sshd` on each managed host can be configured to fetch authorised keys directly from the server:
 
 ```text

@@ -60,7 +60,7 @@ STUB
     # Characters that a shell, printf or JSON could mangle
     CHALLENGE='100%s "quoted" \n * challenge'
     jq -n --arg challenge "$CHALLENGE" \
-        '{"challenge":$challenge,"namespace":"test-namespace"}' > "$STUB_DIR/challenge.response"
+        '{"challenge":$challenge,"namespace":"ssh-key-server-v1"}' > "$STUB_DIR/challenge.response"
     echo 200 > "$STUB_DIR/challenge.status"
     echo '{"keyId":"key-123"}' > "$STUB_DIR/request.response"
     echo 200 > "$STUB_DIR/request.status"
@@ -74,7 +74,7 @@ assert_request_pipes_signed_challenge() {
     run ! grep -q "signature" "$STUB_DIR/request.args"
     [ "$(jq -r '.challenge' "$STUB_DIR/request.stdin")" = "$CHALLENGE" ]
     jq -j '.signature' "$STUB_DIR/request.stdin" > "$STUB_DIR/signature"
-    printf '%s' "$CHALLENGE" | ssh-keygen -Y check-novalidate -n test-namespace -s "$STUB_DIR/signature"
+    printf '%s' "$CHALLENGE" | ssh-keygen -Y check-novalidate -n ssh-key-server-v1 -s "$STUB_DIR/signature"
 }
 
 # ---------------------------------------------------------------------------
@@ -419,6 +419,18 @@ assert_request_pipes_signed_challenge() {
     [ ! -f "$STUB_DIR/request.args" ]
 }
 
+@test "upload refuses to sign when the challenge namespace is not the key server namespace" {
+    "$SCRIPT" create --host up.example.com --comment "Upload test"
+    use_stub_key_server
+    jq -n --arg challenge "$CHALLENGE" \
+        '{"challenge":$challenge,"namespace":"git"}' > "$STUB_DIR/challenge.response"
+    run "$SCRIPT" upload --host up.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Key server returned an unexpected namespace"* ]]
+    [[ "$output" != *"Signing challenge"* ]]
+    [ ! -f "$STUB_DIR/request.args" ]
+}
+
 @test "upload leaves no temp files when signing fails after writing a partial signature" {
     "$SCRIPT" create --host up.example.com --comment "Upload test"
     use_stub_key_server
@@ -520,6 +532,18 @@ assert_revoke_skips_removal_for_namespace() {
 
 @test "revoke skips the server removal when the challenge namespace is null" {
     assert_revoke_skips_removal_for_namespace 'null'
+}
+
+@test "revoke skips the server removal when the challenge namespace is not the key server namespace" {
+    create_uploaded_key
+    jq -n --arg challenge "$CHALLENGE" \
+        '{"challenge":$challenge,"namespace":"git"}' > "$STUB_DIR/challenge.response"
+    run "$SCRIPT" revoke --host rm.example.com --user testuser
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Warning: key server returned an unexpected namespace in the delete challenge; skipping server removal"* ]]
+    [[ "$output" != *"Signing delete challenge"* ]]
+    [ ! -f "$STUB_DIR/request.args" ]
+    assert_revoked_locally_only
 }
 
 # ---------------------------------------------------------------------------

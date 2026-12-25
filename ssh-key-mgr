@@ -665,6 +665,18 @@ import_ssh_key() {
 }
 
 ###############################################################################
+# is_accepted_key_server_namespace
+# The key server chooses the namespace passed to ssh-keygen -Y sign, so it must
+# be one this tool expects; otherwise a rogue server could obtain a signature
+# valid for another purpose (for example the git namespace).
+# Args: NAMESPACE - namespace returned by the key server
+# Returns 0 when accepted, 1 otherwise.
+###############################################################################
+is_accepted_key_server_namespace() {
+  [ "$1" = "${KEYS_SERVER_NAMESPACE:-ssh-key-server-v1}" ]
+}
+
+###############################################################################
 # remove_from_key_server
 # Soft-failure helper: removes a key from the key server using challenge-response.
 # If KEYS_SERVER_URL is unset, curl/jq missing, or .keyserver-id absent, emits
@@ -721,6 +733,11 @@ remove_from_key_server() {
   fi
   if [ -z "$RMV_NAMESPACE" ] || [ "$RMV_NAMESPACE" = "null" ]; then
     info "Warning: key server returned an invalid namespace in the delete challenge; skipping server removal"
+    return 0
+  fi
+
+  if ! is_accepted_key_server_namespace "$RMV_NAMESPACE"; then
+    info "Warning: key server returned an unexpected namespace in the delete challenge; skipping server removal"
     return 0
   fi
 
@@ -814,6 +831,10 @@ upload_to_key_server() {
   fi
   if [ -z "$UPL_NAMESPACE" ] || [ "$UPL_NAMESPACE" = "null" ]; then
     die "Key server returned an invalid namespace"
+  fi
+
+  if ! is_accepted_key_server_namespace "$UPL_NAMESPACE"; then
+    die "Key server returned an unexpected namespace"
   fi
 
   info "Signing challenge..."
