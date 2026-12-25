@@ -11,6 +11,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 ## [Unreleased]
 ### Security
 - Pin GitHub Actions uses: references to commit SHA instead of tag (#41)
+- Restrict key server upload and removal signing to the expected namespace and challenge format
 ### Added
 - PKGBUILD for Arch Linux packaging via makepkg
 - upload subcommand to push an existing key to the key server with challenge-response authentication
