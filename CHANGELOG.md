@@ -45,6 +45,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 ### Changed
 - die() must output to stderr so error messages are not swallowed by stdout pipelines
 - Replaced bare echo/printf calls with die/success/info output helpers for consistent output
+- Key server warnings are now written to stderr instead of stdout
 ### Deprecated
 ### Removed
 ### Deployment Changes
