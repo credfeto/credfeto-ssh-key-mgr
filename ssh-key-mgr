@@ -14,7 +14,7 @@
 #
 # Generate a new SSH Key for a host
 #
-#   ssh-key-mgr create --host <host> [--comment <comment>] [--password]
+#   ssh-key-mgr create --host <host> [--comment <comment>] [--password] [--algorithm <algorithm>]
 #
 #
 # Add an alias to use an existing key for another host
@@ -31,7 +31,7 @@
 #
 # Replace an SSH Key generating a new one
 #
-#   ssh-key-mgr rotate --host <host> [--comment <comment>] [--password]
+#   ssh-key-mgr rotate --host <host> [--comment <comment>] [--password] [--algorithm <algorithm>]
 #
 #  ** Moves the old key into .ssh/old/<key>
 #
@@ -74,7 +74,17 @@ SSH_KEY_DIR=$HOME/.ssh
 SSH_HOSTS_FILE=$SSH_KEY_DIR/config
 
 ## Key algorithm to use
-SSH_KEY_ALGORITHM=ed25519
+# Empty means: the strongest post-quantum hybrid the local OpenSSH supports
+# (mldsa87-p384, then mldsa44-ed25519), else ecdsa-p384 with a warning.
+# Set SSH_KEY_ALGORITHM in the environment to change the default; a matching
+# line in $SSH_KEY_DIR/key-mgr.conf or --algorithm overrides it per key.
+SSH_KEY_ALGORITHM=${SSH_KEY_ALGORITHM:-}
+
+# Algorithms --algorithm, SSH_KEY_ALGORITHM and key-mgr.conf accept
+ACCEPTED_KEY_ALGORITHMS="mldsa87-p384, mldsa44-ed25519, ecdsa-p384, ecdsa-p521, ed25519"
+
+# Key types the key server accepts (credfeto-ssh-key-server)
+ACCEPTED_KEY_SERVER_TYPES="ssh-mldsa44-ed25519, ssh-mldsa87-p384, ecdsa-sha2-nistp384, ecdsa-sha2-nistp521, ssh-ed25519, sk-ssh-ed25519@openssh.com"
 
 # TODO: define a sane number here - don't want to wait for the end of time, but needs to be secure
 # See: https://flak.tedunangst.com/post/new-openssh-key-format-and-bcrypt-pbkdf
@@ -251,12 +261,104 @@ add_config_host_entry() {
 }
 
 ###############################################################################
+# Key algorithm selection
+###############################################################################
+
+# Maps an algorithm name to the ssh-keygen arguments for it.
+# Sets KEYGEN_TYPE (-t), KEYGEN_BITS (-b, empty when not needed) and
+# KEY_SSH_TYPE (the type name in the public key). Returns 1 for an unknown name.
+set_key_algorithm() {
+  KEYGEN_BITS=
+  case "$1" in
+    mldsa87-p384)    KEYGEN_TYPE=mldsa87-p384;    KEY_SSH_TYPE=ssh-mldsa87-p384 ;;
+    mldsa44-ed25519) KEYGEN_TYPE=mldsa44-ed25519; KEY_SSH_TYPE=ssh-mldsa44-ed25519 ;;
+    ecdsa-p384)      KEYGEN_TYPE=ecdsa; KEYGEN_BITS=384; KEY_SSH_TYPE=ecdsa-sha2-nistp384 ;;
+    ecdsa-p521)      KEYGEN_TYPE=ecdsa; KEYGEN_BITS=521; KEY_SSH_TYPE=ecdsa-sha2-nistp521 ;;
+    ed25519)         KEYGEN_TYPE=ed25519;         KEY_SSH_TYPE=ssh-ed25519 ;;
+    *) return 1 ;;
+  esac
+}
+
+# True when the local OpenSSH lists the public key type in `ssh -Q key`
+is_supported_key_type() {
+  command -v ssh >/dev/null 2>&1 || return 1
+  ssh -Q key 2>/dev/null | grep -qx "$1"
+}
+
+# Prints the strongest post-quantum hybrid the local OpenSSH supports, or
+# ecdsa-p384 with a warning when it supports none (never Ed25519 silently)
+default_key_algorithm() {
+  if is_supported_key_type ssh-mldsa87-p384; then
+    printf '%s' mldsa87-p384
+  elif is_supported_key_type ssh-mldsa44-ed25519; then
+    printf '%s' mldsa44-ed25519
+  else
+    warn "Warning: this OpenSSH has no post-quantum key type (needs OpenSSH 10.6+); using ecdsa-p384"
+    printf '%s' ecdsa-p384
+  fi
+}
+
+# Prints the algorithm for the host from $SSH_KEY_DIR/key-mgr.conf: lines of
+# `<host-glob> <algorithm>`, blank lines and `#` comments ignored, first match wins
+host_file_key_algorithm() {
+  HFA_HOST=$1
+  HFA_FILE="$SSH_KEY_DIR/key-mgr.conf"
+  [ -f "$HFA_FILE" ] || return 0
+  while read -r HFA_GLOB HFA_ALGORITHM _; do
+    case "$HFA_GLOB" in
+      ''|'#'*) continue ;;
+    esac
+    # The glob is meant to be matched as a pattern
+    # shellcheck disable=SC2254
+    case "$HFA_HOST" in
+      $HFA_GLOB)
+        printf '%s' "$HFA_ALGORITHM"
+        return 0
+        ;;
+    esac
+  done < "$HFA_FILE"
+}
+
+# Chooses the key algorithm for a host and sets KEY_ALGORITHM, KEYGEN_TYPE,
+# KEYGEN_BITS and KEY_SSH_TYPE. Order: --algorithm, key-mgr.conf,
+# SSH_KEY_ALGORITHM, then the detected default.
+# Args: HOST, ALGORITHM (from --algorithm, may be empty)
+choose_key_algorithm() {
+  KEY_ALGORITHM=$2
+  [ -z "$KEY_ALGORITHM" ] && KEY_ALGORITHM=$(host_file_key_algorithm "$1")
+  [ -z "$KEY_ALGORITHM" ] && KEY_ALGORITHM=$SSH_KEY_ALGORITHM
+  [ -z "$KEY_ALGORITHM" ] && KEY_ALGORITHM=$(default_key_algorithm)
+  set_key_algorithm "$KEY_ALGORITHM" || die "Unknown key algorithm '$KEY_ALGORITHM' (accepted: $ACCEPTED_KEY_ALGORITHMS)"
+  case "$KEY_SSH_TYPE" in
+    ssh-mldsa*)
+      is_supported_key_type "$KEY_SSH_TYPE" || die "Key algorithm '$KEY_ALGORITHM' is not supported by this OpenSSH ($KEY_SSH_TYPE missing from ssh -Q key)"
+      ;;
+  esac
+}
+
+# Generates a key pair with the chosen algorithm.
+# Args: PRIVATE_KEY_FILENAME, COMMENT, SKIP_PASSWORD (1 = no passphrase)
+# The -a KDF rounds apply to every type: all are written in the OpenSSH format.
+generate_ssh_key() {
+  GSK_FILE=$1
+  GSK_COMMENT=$2
+  GSK_SKIP_PASSWORD=$3
+  info "Key algorithm: $KEY_ALGORITHM ($KEY_SSH_TYPE)"
+  set -- -a "$SSH_KEY_ROUNDS" -t "$KEYGEN_TYPE"
+  [ -n "$KEYGEN_BITS" ] && set -- "$@" -b "$KEYGEN_BITS"
+  set -- "$@" -C "$GSK_COMMENT"
+  [ "$GSK_SKIP_PASSWORD" -eq "1" ] && set -- "$@" -P ""
+  ssh-keygen "$@" -f "$GSK_FILE"
+}
+
+###############################################################################
 # create_ssh_key
 ###############################################################################
 create_ssh_key() {
   HOST=
   COMMENT=
   SKIP_PASSWORD=1
+  ALGORITHM=
   REMOTE_USER=$USER
   while [ $# -gt 0 ]; do
     key="$1"
@@ -278,6 +380,11 @@ create_ssh_key() {
         ;;
       -u|--user)
         REMOTE_USER="$2"
+        shift # past argument
+        shift # past value
+        ;;
+      --algorithm)
+        ALGORITHM="$2"
         shift # past argument
         shift # past value
         ;;
@@ -306,8 +413,8 @@ create_ssh_key() {
 
   info "Creating new SSH key for $HOST"
   info "Private Key: $PRIVATE_KEY_FILENAME"
-  [ "$SKIP_PASSWORD" -eq "1" ] && ssh-keygen -a "$SSH_KEY_ROUNDS" -t "$SSH_KEY_ALGORITHM" -C "$COMMENT" -P "" -f "$PRIVATE_KEY_FILENAME"
-  [ "$SKIP_PASSWORD" -eq "0" ] && ssh-keygen -a "$SSH_KEY_ROUNDS" -t "$SSH_KEY_ALGORITHM" -C "$COMMENT" -f "$PRIVATE_KEY_FILENAME"
+  choose_key_algorithm "$HOST" "$ALGORITHM"
+  generate_ssh_key "$PRIVATE_KEY_FILENAME" "$COMMENT" "$SKIP_PASSWORD"
 
   add_config_host_entry "$HOST" "$KEY_BASE_NAME"
 
@@ -394,6 +501,7 @@ rotate_ssh_key() {
   HOST=
   COMMENT=
   SKIP_PASSWORD=0
+  ALGORITHM=
   REMOTE_USER=$USER
   while [ $# -gt 0 ]; do
     key="$1"
@@ -415,6 +523,11 @@ rotate_ssh_key() {
         ;;
       -u|--user)
         REMOTE_USER="$2"
+        shift # past argument
+        shift # past value
+        ;;
+      --algorithm)
+        ALGORITHM="$2"
         shift # past argument
         shift # past value
         ;;
@@ -441,8 +554,8 @@ rotate_ssh_key() {
 
   info "Rotating SSH key for $HOST"
   info "Private Key: $PRIVATE_KEY_FILENAME"
-  [ "$SKIP_PASSWORD" -eq "1" ] && ssh-keygen -a "$SSH_KEY_ROUNDS" -t "$SSH_KEY_ALGORITHM" -C "$COMMENT" -P "" -f "$PRIVATE_KEY_FILENAME.new"
-  [ "$SKIP_PASSWORD" -eq "0" ] && ssh-keygen -a "$SSH_KEY_ROUNDS" -t "$SSH_KEY_ALGORITHM" -C "$COMMENT" -f "$PRIVATE_KEY_FILENAME.new"
+  choose_key_algorithm "$HOST" "$ALGORITHM"
+  generate_ssh_key "$PRIVATE_KEY_FILENAME.new" "$COMMENT" "$SKIP_PASSWORD"
 
   REMOVAL_FAILED=0
   if [ -f "$PRIVATE_KEY_FILENAME.new" ] && [ -f "$PRIVATE_KEY_FILENAME.new.pub" ]; then
@@ -958,8 +1071,8 @@ upload_to_key_server() {
 
   UPL_KEY_TYPE=$(cut -d' ' -f1 "$UPL_PUBLIC_KEY")
   case "$UPL_KEY_TYPE" in
-    ssh-ed25519|sk-ssh-ed25519@openssh.com) ;;
-    *) die "Key type '$UPL_KEY_TYPE' is not accepted by the key server (only ssh-ed25519 and sk-ssh-ed25519@openssh.com)" ;;
+    ssh-mldsa44-ed25519|ssh-mldsa87-p384|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-ed25519|sk-ssh-ed25519@openssh.com) ;;
+    *) die "Key type '$UPL_KEY_TYPE' is not accepted by the key server (accepted: $ACCEPTED_KEY_SERVER_TYPES)" ;;
   esac
 
   info "Fetching add-challenge for $UPL_KEY_HOST/$UPL_REMOTE_USER..."
@@ -1121,13 +1234,13 @@ elif [ "$ACTION" = "help"  ] || [ "$ACTION" = "--?" ] || [ "$ACTION" = "--help" 
   info "SSH Key manager"
   info "Usage:"
   info "Generate a new SSH Key for a host"
-  example "$PROG create --host <host> --comment <comment> [--no-password] [--user <user>]"
+  example "$PROG create --host <host> --comment <comment> [--no-password] [--user <user>] [--algorithm <algorithm>]"
   info "Add an alias to use an existing key for another host"
   example "$PROG alias --host <host> --additional-host <host>"
   info "Revoke an SSH Key"
   example "$PROG revoke --host <host> [--user <user>]"
   info "Replace an SSH Key generating a new one"
-  example "$PROG rotate --host <host> --comment <comment> [--no-password] [--user <user>]"
+  example "$PROG rotate --host <host> --comment <comment> [--no-password] [--user <user>] [--algorithm <algorithm>]"
   info "Show the public key for a host"
   example "$PROG show --host <host>"
   info "Unlock an SSH Private key for a host and add to the ssh-agent"

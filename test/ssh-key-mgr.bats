@@ -17,6 +17,32 @@ setup() {
     mkdir -p "$HOME"
     unset KEYS_SERVER_URL
     unset SSH_AUTH_SOCK
+    # Ed25519 keys are quick to make and work with every OpenSSH; the key
+    # algorithm tests unset this to exercise the detected default
+    export SSH_KEY_ALGORITHM=ed25519
+}
+
+# Puts a stub ssh first on PATH whose `ssh -Q key` lists only the given key
+# types, so the detected default can be tested on any OpenSSH
+use_stub_ssh_key_types() {
+    mkdir -p "$BATS_TEST_TMPDIR/ssh-stub"
+    printf '%s\n' "$@" > "$BATS_TEST_TMPDIR/ssh-stub/types"
+    cat > "$BATS_TEST_TMPDIR/ssh-stub/ssh" <<STUB
+#!/bin/sh
+[ "\$1" = "-Q" ] && [ "\$2" = "key" ] && cat "$BATS_TEST_TMPDIR/ssh-stub/types" && exit 0
+exit 1
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/ssh-stub/ssh"
+    export PATH="$BATS_TEST_TMPDIR/ssh-stub:$PATH"
+}
+
+# Skips the test unless the real OpenSSH supports the key type
+require_key_type() {
+    ssh -Q key 2>/dev/null | grep -qx "$1" || skip "this OpenSSH does not support $1"
+}
+
+key_type_of() {
+    cut -d' ' -f1 "$HOME/.ssh/id_$1.pub"
 }
 
 teardown() {
@@ -974,4 +1000,134 @@ make_limited_path() {
     touch "$HOME/.ssh/id_ed25519.pub"
     run "$SCRIPT" audit
     [[ "$output" =~ "Warning: default id_ed25519 key files exist" ]]
+}
+
+# ---------------------------------------------------------------------------
+# key algorithm
+# ---------------------------------------------------------------------------
+
+@test "create with no options makes an ML-DSA-44/Ed25519 key when that is the best supported" {
+    require_key_type ssh-mldsa44-ed25519
+    unset SSH_KEY_ALGORITHM
+    use_stub_ssh_key_types ssh-ed25519 ssh-mldsa44-ed25519 ecdsa-sha2-nistp384
+    run "$SCRIPT" create --host pq.example.com --comment "PQ test"
+    [ "$status" -eq 0 ]
+    [ "$(key_type_of pq.example.com)" = "ssh-mldsa44-ed25519" ]
+}
+
+@test "create with no options prefers ML-DSA-87/P-384 when supported" {
+    require_key_type ssh-mldsa87-p384
+    unset SSH_KEY_ALGORITHM
+    run "$SCRIPT" create --host pq87.example.com --comment "PQ test"
+    [ "$status" -eq 0 ]
+    [ "$(key_type_of pq87.example.com)" = "ssh-mldsa87-p384" ]
+}
+
+@test "create with no options falls back to P-384 with a warning when no post-quantum type is supported" {
+    unset SSH_KEY_ALGORITHM
+    use_stub_ssh_key_types ssh-ed25519 ecdsa-sha2-nistp384 ecdsa-sha2-nistp521
+    run "$SCRIPT" create --host classic.example.com --comment "Fallback test"
+    [ "$status" -eq 0 ]
+    [ "$(key_type_of classic.example.com)" = "ecdsa-sha2-nistp384" ]
+    [[ "$output" == *"no post-quantum key type"* ]]
+}
+
+@test "create --algorithm ed25519 makes an Ed25519 key" {
+    unset SSH_KEY_ALGORITHM
+    run "$SCRIPT" create --host ed.example.com --comment "Ed25519 test" --algorithm ed25519
+    [ "$status" -eq 0 ]
+    [ "$(key_type_of ed.example.com)" = "ssh-ed25519" ]
+}
+
+@test "create --algorithm ecdsa-p521 makes a P-521 key" {
+    run "$SCRIPT" create --host p521.example.com --comment "P-521 test" --algorithm ecdsa-p521
+    [ "$status" -eq 0 ]
+    [ "$(key_type_of p521.example.com)" = "ecdsa-sha2-nistp521" ]
+}
+
+@test "SSH_KEY_ALGORITHM sets the default" {
+    export SSH_KEY_ALGORITHM=ecdsa-p384
+    run "$SCRIPT" create --host env.example.com --comment "Env test"
+    [ "$status" -eq 0 ]
+    [ "$(key_type_of env.example.com)" = "ecdsa-sha2-nistp384" ]
+}
+
+@test "key-mgr.conf picks Ed25519 for a matching host and leaves other hosts on the default" {
+    unset SSH_KEY_ALGORITHM
+    use_stub_ssh_key_types ssh-ed25519 ecdsa-sha2-nistp384
+    mkdir -p "$HOME/.ssh"
+    printf '# hosts that only take Ed25519\n\n*.mikrotik.lan ed25519\n' > "$HOME/.ssh/key-mgr.conf"
+    "$SCRIPT" create --host router.mikrotik.lan --comment "Router test"
+    "$SCRIPT" create --host server.example.com --comment "Server test"
+    [ "$(key_type_of router.mikrotik.lan)" = "ssh-ed25519" ]
+    [ "$(key_type_of server.example.com)" = "ecdsa-sha2-nistp384" ]
+}
+
+@test "key-mgr.conf wins over SSH_KEY_ALGORITHM and --algorithm wins over key-mgr.conf" {
+    export SSH_KEY_ALGORITHM=ecdsa-p521
+    mkdir -p "$HOME/.ssh"
+    printf '*.mikrotik.lan ed25519\n' > "$HOME/.ssh/key-mgr.conf"
+    "$SCRIPT" create --host r1.mikrotik.lan --comment "File test"
+    "$SCRIPT" create --host r2.mikrotik.lan --comment "Option test" --algorithm ecdsa-p384
+    [ "$(key_type_of r1.mikrotik.lan)" = "ssh-ed25519" ]
+    [ "$(key_type_of r2.mikrotik.lan)" = "ecdsa-sha2-nistp384" ]
+}
+
+@test "create with an unknown algorithm exits non-zero and lists the accepted ones" {
+    run "$SCRIPT" create --host bad.example.com --comment "Bad test" --algorithm rsa
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Unknown key algorithm 'rsa'"* ]]
+    [[ "$output" == *"mldsa44-ed25519"* ]]
+    [ ! -f "$HOME/.ssh/id_bad.example.com" ]
+}
+
+@test "create with a post-quantum algorithm this OpenSSH lacks exits non-zero" {
+    use_stub_ssh_key_types ssh-ed25519 ecdsa-sha2-nistp384
+    run "$SCRIPT" create --host nopq.example.com --comment "No PQ test" --algorithm mldsa87-p384
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"not supported by this OpenSSH"* ]]
+    [ ! -f "$HOME/.ssh/id_nopq.example.com" ]
+}
+
+@test "rotate --algorithm makes the new key with that algorithm" {
+    "$SCRIPT" create --host rot.example.com --comment "Rotate test"
+    run "$SCRIPT" rotate --host rot.example.com --comment "Rotated" --no-password --algorithm ecdsa-p384
+    [ "$status" -eq 0 ]
+    [ "$(key_type_of rot.example.com)" = "ecdsa-sha2-nistp384" ]
+}
+
+@test "upload accepts a P-384 key" {
+    "$SCRIPT" create --host up384.example.com --comment "Upload test" --algorithm ecdsa-p384
+    use_stub_key_server
+    run "$SCRIPT" upload --host up384.example.com --user testuser
+    [ "$status" -eq 0 ]
+    assert_request_pipes_signed_challenge
+}
+
+@test "upload accepts an ML-DSA-44/Ed25519 key" {
+    require_key_type ssh-mldsa44-ed25519
+    "$SCRIPT" create --host uppq.example.com --comment "Upload test" --algorithm mldsa44-ed25519
+    use_stub_key_server
+    run "$SCRIPT" upload --host uppq.example.com --user testuser
+    [ "$status" -eq 0 ]
+    assert_request_pipes_signed_challenge
+}
+
+@test "upload refuses a key type the key server does not accept" {
+    mkdir -p "$BATS_TEST_TMPDIR/src"
+    ssh-keygen -t rsa -b 3072 -C "rsa test" -P "" -f "$BATS_TEST_TMPDIR/src/testkey" -q
+    "$SCRIPT" import --host rsa.example.com --source "$BATS_TEST_TMPDIR/src/testkey"
+    use_stub_key_server
+    run "$SCRIPT" upload --host rsa.example.com --user testuser
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Key type 'ssh-rsa' is not accepted by the key server"* ]]
+    [[ "$output" == *"ssh-mldsa87-p384"* ]]
+    [ ! -f "$STUB_DIR/request.args" ]
+}
+
+@test "help lists --algorithm for create and rotate" {
+    run "$SCRIPT" help
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"create --host <host> --comment <comment> [--no-password] [--user <user>] [--algorithm <algorithm>]"* ]]
+    [[ "$output" == *"rotate --host <host> --comment <comment> [--no-password] [--user <user>] [--algorithm <algorithm>]"* ]]
 }

@@ -2,7 +2,7 @@
 
 SSH Key Manager: a POSIX shell script that manages per-host SSH keys and their entries in `~/.ssh/config`.
 
-Each host gets its own ed25519 key pair named `id_<host>` stored in `~/.ssh/`. The script keeps `~/.ssh/config` in sync so SSH automatically uses the correct identity file for each host.
+Each host gets its own key pair (post-quantum by default, see [Key Algorithm](#key-algorithm)) named `id_<host>` stored in `~/.ssh/`. The script keeps `~/.ssh/config` in sync so SSH automatically uses the correct identity file for each host.
 
 ## Build Status
 
@@ -39,10 +39,10 @@ ssh-key-mgr <subcommand> [options]
 
 ### create
 
-Generate a new ed25519 SSH key pair for a host and add it to `~/.ssh/config`.
+Generate a new SSH key pair for a host and add it to `~/.ssh/config`. The key algorithm is chosen as described in [Key Algorithm](#key-algorithm).
 
 ```sh
-ssh-key-mgr create --host <host> --comment <comment> [--no-password] [--user <user>]
+ssh-key-mgr create --host <host> --comment <comment> [--no-password] [--user <user>] [--algorithm <algorithm>]
 ```
 
 | Option | Required | Description |
@@ -51,6 +51,7 @@ ssh-key-mgr create --host <host> --comment <comment> [--no-password] [--user <us
 | `--comment <comment>` | No | Key comment embedded in the public key. Defaults to `<host> for <user>@<hostname>`. |
 | `--no-password` | No | Generate the key without a passphrase. Omitting this flag prompts for a passphrase. |
 | `--user <user>` | No | User to register the key under on the key server. Defaults to `$USER`. Only used when `KEYS_SERVER_URL` is set. |
+| `--algorithm <algorithm>` | No | Key algorithm: `mldsa87-p384`, `mldsa44-ed25519`, `ecdsa-p384`, `ecdsa-p521` or `ed25519`. Overrides `key-mgr.conf` and `SSH_KEY_ALGORITHM`. |
 
 After generation the public key is printed to stdout. If `KEYS_SERVER_URL` is set, the new key is automatically uploaded to the key server. If the upload fails, a warning is printed but the local key and config entry are retained.
 
@@ -91,7 +92,7 @@ If the key server removal fails (a curl error, a non-2xx response, an invalid ch
 Replace an existing host key with a freshly generated one. The old key pair is moved to `~/.ssh/old/` before the new key is written.
 
 ```sh
-ssh-key-mgr rotate --host <host> --comment <comment> [--no-password] [--user <user>]
+ssh-key-mgr rotate --host <host> --comment <comment> [--no-password] [--user <user>] [--algorithm <algorithm>]
 ```
 
 | Option | Required | Description |
@@ -100,6 +101,7 @@ ssh-key-mgr rotate --host <host> --comment <comment> [--no-password] [--user <us
 | `--comment <comment>` | Yes | Key comment for the new public key. |
 | `--no-password` | No | Generate the replacement key without a passphrase. Omitting this flag prompts for a passphrase. |
 | `--user <user>` | No | User to update the key for on the key server. Defaults to `$USER`. Only used when `KEYS_SERVER_URL` is set. |
+| `--algorithm <algorithm>` | No | Key algorithm for the new key, as for `create`. |
 
 After rotation the new public key is printed to stdout.
 
@@ -184,7 +186,7 @@ ssh-key-mgr upload --host <host> [--user <user>]
 
 The `KEYS_SERVER_URL` environment variable must be set to the base URL of the key server (see [Key Server Integration](#key-server-integration)).
 
-The server only accepts `ssh-ed25519` and `sk-ssh-ed25519@openssh.com` keys. The command fails fast with a clear message if the key type is not supported.
+The server accepts `ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`, `ssh-ed25519` and `sk-ssh-ed25519@openssh.com` keys. Post-quantum and ECDSA keys need a key server version that accepts them. The command fails fast with a clear message if the key type is not supported.
 
 The key ID returned by the server is stored in `~/.ssh/id_<host>.keyserver-id` for use by future `rotate` and `revoke` operations.
 
@@ -235,7 +237,30 @@ AuthorizedKeysCommandUser nobody
 
 ## Key Algorithm
 
-All keys are generated using **ed25519** with **1500 bcrypt KDF rounds** for passphrase-protected keys.
+New keys use the first of these that gives an algorithm:
+
+1. `--algorithm <algorithm>` on `create` or `rotate`.
+2. The first matching line in `~/.ssh/key-mgr.conf`.
+3. The `SSH_KEY_ALGORITHM` environment variable.
+4. The strongest post-quantum hybrid that the local OpenSSH lists in `ssh -Q key`: `mldsa87-p384` (OpenSSH 10.7+), then `mldsa44-ed25519` (OpenSSH 10.6+). If it has neither, `ecdsa-p384` is used and a warning is printed. Ed25519 is never picked silently.
+
+| Algorithm | `ssh-keygen` arguments | Public key type |
+| --- | --- | --- |
+| `mldsa87-p384` | `-t mldsa87-p384` | `ssh-mldsa87-p384` |
+| `mldsa44-ed25519` | `-t mldsa44-ed25519` | `ssh-mldsa44-ed25519` |
+| `ecdsa-p384` | `-t ecdsa -b 384` | `ecdsa-sha2-nistp384` |
+| `ecdsa-p521` | `-t ecdsa -b 521` | `ecdsa-sha2-nistp521` |
+| `ed25519` | `-t ed25519` | `ssh-ed25519` |
+
+`~/.ssh/key-mgr.conf` sets the algorithm per host, for hosts that cannot use post-quantum keys yet. Each line is a host glob and an algorithm; blank lines and `#` comments are ignored, and the first matching line wins:
+
+```text
+# MikroTik RouterOS and GitHub only take Ed25519 today
+*.mikrotik.lan ed25519
+github.com     ed25519
+```
+
+A post-quantum algorithm the local OpenSSH does not support is refused. Every key is written in the OpenSSH format with **1500 bcrypt KDF rounds** for passphrase-protected keys.
 
 ## Changelog
 
