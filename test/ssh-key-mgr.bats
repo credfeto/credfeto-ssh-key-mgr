@@ -170,6 +170,65 @@ assert_request_pipes_signed_challenge() {
     grep -q "Host testhost.example.com" "$HOME/.ssh/config"
 }
 
+# Puts a stub ssh-keygen first on PATH that records its arguments, so the passphrase handling can be tested
+use_recording_ssh_keygen() {
+    REAL_KEYGEN=$(command -v ssh-keygen)
+    mkdir -p "$BATS_TEST_TMPDIR/keygen-stub"
+    cat > "$BATS_TEST_TMPDIR/keygen-stub/ssh-keygen" <<STUB
+#!/bin/sh
+printf '%s\\n' "\$*" >> "$BATS_TEST_TMPDIR/keygen-args"
+exec "$REAL_KEYGEN" "\$@"
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/keygen-stub/ssh-keygen"
+    export PATH="$BATS_TEST_TMPDIR/keygen-stub:$PATH"
+}
+
+@test "create makes a key without a passphrase by default" {
+    run "$SCRIPT" create --host nopass.example.com --comment "Default"
+    [ "$status" -eq 0 ]
+    run ssh-keygen -y -P "" -f "$HOME/.ssh/id_nopass.example.com"
+    [ "$status" -eq 0 ]
+}
+
+@test "create --no-password makes a key without a passphrase" {
+    run "$SCRIPT" create --host nopass2.example.com --comment "Explicit" --no-password
+    [ "$status" -eq 0 ]
+    run ssh-keygen -y -P "" -f "$HOME/.ssh/id_nopass2.example.com"
+    [ "$status" -eq 0 ]
+}
+
+@test "create --password does not pass an empty passphrase to ssh-keygen" {
+    use_recording_ssh_keygen
+    run "$SCRIPT" create --host withpass.example.com --comment "Prompt" --password </dev/null
+    [ -f "$BATS_TEST_TMPDIR/keygen-args" ]
+    run grep -c -e '-P ' "$BATS_TEST_TMPDIR/keygen-args"
+    [ "$output" = "0" ]
+}
+
+@test "create without --password passes an empty passphrase to ssh-keygen" {
+    use_recording_ssh_keygen
+    run "$SCRIPT" create --host defpass.example.com --comment "Default"
+    [ "$status" -eq 0 ]
+    grep -q -e '-P ' "$BATS_TEST_TMPDIR/keygen-args"
+}
+
+@test "rotate makes a key without a passphrase by default" {
+    "$SCRIPT" create --host rotnopass.example.com --comment "Original"
+    run "$SCRIPT" rotate --host rotnopass.example.com --comment "Rotated"
+    [ "$status" -eq 0 ]
+    run ssh-keygen -y -P "" -f "$HOME/.ssh/id_rotnopass.example.com"
+    [ "$status" -eq 0 ]
+}
+
+@test "rotate --password does not pass an empty passphrase to ssh-keygen" {
+    "$SCRIPT" create --host rotpass.example.com --comment "Original"
+    use_recording_ssh_keygen
+    run "$SCRIPT" rotate --host rotpass.example.com --comment "Rotated" --password </dev/null
+    [ -f "$BATS_TEST_TMPDIR/keygen-args" ]
+    run grep -c -e '-P ' "$BATS_TEST_TMPDIR/keygen-args"
+    [ "$output" = "0" ]
+}
+
 @test "create for existing host exits non-zero" {
     "$SCRIPT" create --host dup.example.com --comment "First key"
     run "$SCRIPT" create --host dup.example.com --comment "Duplicate key"
@@ -1128,6 +1187,6 @@ make_limited_path() {
 @test "help lists --algorithm for create and rotate" {
     run "$SCRIPT" help
     [ "$status" -eq 0 ]
-    [[ "$output" == *"create --host <host> --comment <comment> [--no-password] [--user <user>] [--algorithm <algorithm>]"* ]]
-    [[ "$output" == *"rotate --host <host> --comment <comment> [--no-password] [--user <user>] [--algorithm <algorithm>]"* ]]
+    [[ "$output" == *"create --host <host> --comment <comment> [--password] [--no-password] [--user <user>] [--algorithm <algorithm>]"* ]]
+    [[ "$output" == *"rotate --host <host> --comment <comment> [--password] [--no-password] [--user <user>] [--algorithm <algorithm>]"* ]]
 }

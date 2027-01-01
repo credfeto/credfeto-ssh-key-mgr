@@ -14,7 +14,7 @@
 #
 # Generate a new SSH Key for a host
 #
-#   ssh-key-mgr create --host <host> [--comment <comment>] [--password] [--algorithm <algorithm>]
+#   ssh-key-mgr create --host <host> [--comment <comment>] [--password] [--no-password] [--algorithm <algorithm>]
 #
 #
 # Add an alias to use an existing key for another host
@@ -31,7 +31,7 @@
 #
 # Replace an SSH Key generating a new one
 #
-#   ssh-key-mgr rotate --host <host> [--comment <comment>] [--password] [--algorithm <algorithm>]
+#   ssh-key-mgr rotate --host <host> [--comment <comment>] [--password] [--no-password] [--algorithm <algorithm>]
 #
 #  ** Moves the old key into .ssh/old/<key>
 #
@@ -378,6 +378,10 @@ create_ssh_key() {
         SKIP_PASSWORD=0
         shift # past argument
         ;;
+      -n|--no-password)
+        SKIP_PASSWORD=1
+        shift # past argument
+        ;;
       -u|--user)
         REMOTE_USER="$2"
         shift # past argument
@@ -500,7 +504,7 @@ alias_ssh_key() {
 rotate_ssh_key() {
   HOST=
   COMMENT=
-  SKIP_PASSWORD=0
+  SKIP_PASSWORD=1
   ALGORITHM=
   REMOTE_USER=$USER
   while [ $# -gt 0 ]; do
@@ -516,6 +520,10 @@ rotate_ssh_key() {
         COMMENT="$2"
         shift # past argument
         shift # past value
+        ;;
+      -p|--password)
+        SKIP_PASSWORD=0
+        shift # past argument
         ;;
       -n|--no-password)
         SKIP_PASSWORD=1
@@ -1234,13 +1242,13 @@ elif [ "$ACTION" = "help"  ] || [ "$ACTION" = "--?" ] || [ "$ACTION" = "--help" 
   info "SSH Key manager"
   info "Usage:"
   info "Generate a new SSH Key for a host"
-  example "$PROG create --host <host> --comment <comment> [--no-password] [--user <user>] [--algorithm <algorithm>]"
+  example "$PROG create --host <host> --comment <comment> [--password] [--no-password] [--user <user>] [--algorithm <algorithm>]"
   info "Add an alias to use an existing key for another host"
   example "$PROG alias --host <host> --additional-host <host>"
   info "Revoke an SSH Key"
   example "$PROG revoke --host <host> [--user <user>]"
   info "Replace an SSH Key generating a new one"
-  example "$PROG rotate --host <host> --comment <comment> [--no-password] [--user <user>] [--algorithm <algorithm>]"
+  example "$PROG rotate --host <host> --comment <comment> [--password] [--no-password] [--user <user>] [--algorithm <algorithm>]"
   info "Show the public key for a host"
   example "$PROG show --host <host>"
   info "Unlock an SSH Private key for a host and add to the ssh-agent"
