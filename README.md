@@ -42,14 +42,15 @@ ssh-key-mgr <subcommand> [options]
 Generate a new SSH key pair for a host and add it to `~/.ssh/config`. The key algorithm is chosen as described in [Key Algorithm](#key-algorithm).
 
 ```sh
-ssh-key-mgr create --host <host> --comment <comment> [--no-password] [--user <user>] [--algorithm <algorithm>]
+ssh-key-mgr create --host <host> --comment <comment> [--password] [--no-password] [--user <user>] [--algorithm <algorithm>]
 ```
 
 | Option | Required | Description |
 | --- | --- | --- |
 | `--host <host>` | Yes | Hostname to create the key for. The key is stored as `~/.ssh/id_<host>`. |
 | `--comment <comment>` | No | Key comment embedded in the public key. Defaults to `<host> for <user>@<hostname>`. |
-| `--no-password` | No | Generate the key without a passphrase. Omitting this flag prompts for a passphrase. |
+| `--password` | No | Prompt for a passphrase to protect the key. Without it the key has no passphrase. |
+| `--no-password` | No | Generate the key without a passphrase. This is the default, so the flag is accepted for compatibility. |
 | `--user <user>` | No | User to register the key under on the key server. Defaults to `$USER`. Only used when `KEYS_SERVER_URL` is set. |
 | `--algorithm <algorithm>` | No | Key algorithm: `mldsa87-p384`, `mldsa44-ed25519`, `ecdsa-p384`, `ecdsa-p521` or `ed25519`. Overrides `key-mgr.conf` and `SSH_KEY_ALGORITHM`. |
 
@@ -92,14 +93,15 @@ If the key server removal fails (a curl error, a non-2xx response, an invalid ch
 Replace an existing host key with a freshly generated one. The old key pair is moved to `~/.ssh/old/` before the new key is written.
 
 ```sh
-ssh-key-mgr rotate --host <host> --comment <comment> [--no-password] [--user <user>] [--algorithm <algorithm>]
+ssh-key-mgr rotate --host <host> --comment <comment> [--password] [--no-password] [--user <user>] [--algorithm <algorithm>]
 ```
 
 | Option | Required | Description |
 | --- | --- | --- |
 | `--host <host>` | Yes | Hostname whose key is to be rotated. |
 | `--comment <comment>` | Yes | Key comment for the new public key. |
-| `--no-password` | No | Generate the replacement key without a passphrase. Omitting this flag prompts for a passphrase. |
+| `--password` | No | Prompt for a passphrase to protect the replacement key. Without it the key has no passphrase. |
+| `--no-password` | No | Generate the replacement key without a passphrase. This is the default, so the flag is accepted for compatibility. |
 | `--user <user>` | No | User to update the key for on the key server. Defaults to `$USER`. Only used when `KEYS_SERVER_URL` is set. |
 | `--algorithm <algorithm>` | No | Key algorithm for the new key, as for `create`. |
 
